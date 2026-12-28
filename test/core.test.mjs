@@ -1,0 +1,83 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  apiBaseCandidates,
+  chooseApiForJob,
+  normalizeBaseUrl,
+  normalizeImageResults,
+  parseModelList,
+  safeErrorMessage,
+} from '../src/core.js';
+import { configureProvider, generateWithProvider, removeProvider } from '../server/api-providers.mjs';
+
+test('normalizes a root API address and discovers common OpenAI path candidates', () => {
+  assert.equal(normalizeBaseUrl('https://images.example.test/v1/'), 'https://images.example.test');
+  assert.deepEqual(apiBaseCandidates('https://images.example.test'), [
+    'https://images.example.test/v1',
+    'https://images.example.test/openai/v1',
+    'https://images.example.test/api/v1',
+    'https://images.example.test',
+  ]);
+});
+
+test('rejects credentials and query parameters in API root addresses', () => {
+  assert.throws(() => normalizeBaseUrl('https://user:pass@images.example.test'), /用户名或密码/);
+  assert.throws(() => normalizeBaseUrl('https://images.example.test?key=value'), /查询参数/);
+});
+
+test('parses common model list response shapes and removes duplicates', () => {
+  assert.deepEqual(parseModelList({ data: [{ id: 'image-model' }, { id: 'image-model' }, { name: 'other' }] }), [
+    { id: 'image-model', label: 'image-model' },
+    { id: 'other', label: 'other' },
+  ]);
+});
+
+test('normalizes Base64 and URL image response variants', () => {
+  assert.deepEqual(normalizeImageResults({ output: { images: [{ base64: 'YWJj', mime_type: 'image/webp' }] } }), [
+    { base64: 'YWJj', mimeType: 'image/webp' },
+  ]);
+  assert.deepEqual(normalizeImageResults({ result: { data: [{ url: 'https://images.example.test/result.png' }] } }), [
+    { url: 'https://images.example.test/result.png', mimeType: 'image/png' },
+  ]);
+});
+
+test('schedules a full preferred API onto another available API', () => {
+  const apis = [
+    { id: 'api-a', enabled: true, selectedModel: 'model-a', concurrency: 1 },
+    { id: 'api-b', enabled: true, selectedModel: 'model-b', concurrency: 2 },
+  ];
+  const selected = chooseApiForJob({ apiIds: ['api-a', 'api-b'], preferredApiId: 'api-a' }, apis, new Map([['api-a', 1]]));
+  assert.equal(selected.id, 'api-b');
+});
+
+test('leaves a job queued when every selected API is at its limit', () => {
+  const apis = [{ id: 'api-a', enabled: true, selectedModel: 'model-a', concurrency: 1 }];
+  const selected = chooseApiForJob({ apiIds: ['api-a'], preferredApiId: 'api-a' }, apis, new Map([['api-a', 1]]));
+  assert.equal(selected, null);
+});
+
+test('redacts credentials from errors', () => {
+  assert.equal(safeErrorMessage(new Error('bad credential secret-value'), 'secret-value'), 'bad credential [已隐藏]');
+});
+
+test('server-side provider slots enforce each provider concurrency limit', async () => {
+  const previousFetch = globalThis.fetch;
+  let active = 0;
+  let maximum = 0;
+  globalThis.fetch = async () => {
+    active += 1;
+    maximum = Math.max(maximum, active);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    active -= 1;
+    return new Response(JSON.stringify({ data: [{ b64_json: 'YWJj' }] }), { headers: { 'Content-Type': 'application/json' } });
+  };
+
+  try {
+    configureProvider({ id: 'test-provider-limit', name: 'Test', baseUrl: 'https://images.example.test', adapter: 'openai', enabled: true, concurrency: 1 });
+    await Promise.all([1, 2, 3].map(() => generateWithProvider({ apiId: 'test-provider-limit', model: 'test-model', prompt: 'synthetic test' }, new AbortController().signal)));
+    assert.equal(maximum, 1);
+  } finally {
+    globalThis.fetch = previousFetch;
+    removeProvider('test-provider-limit');
+  }
+});

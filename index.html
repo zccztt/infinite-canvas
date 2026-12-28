@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f8f9fb" />
+    <title>Infinite Canvas · 灵感画布</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script type="module" src="/src/app.js"></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="#canvas" aria-label="灵感画布首页">
+          <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span class="brand-name">canvas<span class="brand-light">/studio</span></span>
+        </a>
+        <div class="topbar-center">
+          <span class="workspace-label">我的工作区</span>
+          <span class="save-indicator"><i></i> 已自动保存</span>
+        </div>
+        <div class="topbar-actions">
+          <button class="button button-quiet" id="import-button" type="button" title="导入画布">导入</button>
+          <button class="button button-quiet" id="export-button" type="button" title="导出画布和图片">导出</button>
+          <input id="import-file" type="file" accept="application/json,.json" hidden />
+          <button class="avatar" type="button" aria-label="本地工作区">U</button>
+        </div>
+      </header>
+
+      <main class="main-layout">
+        <aside class="sidebar">
+          <div class="sidebar-heading">
+            <div>
+              <p class="eyebrow">工作区</p>
+              <h1>灵感画布</h1>
+            </div>
+            <button class="icon-button" id="add-api-button" type="button" aria-label="添加 API" title="添加 API">＋</button>
+          </div>
+
+          <section class="api-section">
+            <div class="section-heading">
+              <div class="section-title">API 服务 <span class="count-pill" id="api-count">0</span></div>
+              <button class="text-button" id="refresh-all-button" type="button">刷新模型</button>
+            </div>
+            <div id="api-list" class="api-list"></div>
+            <button class="add-api-row" id="add-api-row" type="button"><span>＋</span> 添加 API 服务</button>
+            <p class="micro-note">任务会优先使用所选服务。达到单项并发上限后，会调度到其他可用服务。</p>
+          </section>
+
+          <section class="sidebar-history">
+            <div class="section-heading">
+              <div class="section-title">最近生成 <span class="count-pill" id="history-count">0</span></div>
+              <button class="text-button" id="view-history-button" type="button">查看全部</button>
+            </div>
+            <div id="recent-history" class="recent-history"></div>
+          </section>
+
+          <div class="sidebar-footer">
+            <span class="secure-dot"></span>
+            <span>API 凭据仅保留在本地服务内存</span>
+          </div>
+        </aside>
+
+        <section class="studio">
+          <div class="studio-header">
+            <div class="view-tabs" role="tablist" aria-label="工作区视图">
+              <button class="view-tab is-active" id="canvas-tab" type="button" role="tab" aria-selected="true">画布</button>
+              <button class="view-tab" id="history-tab" type="button" role="tab" aria-selected="false">历史记录</button>
+            </div>
+            <div class="canvas-actions" id="canvas-actions">
+              <button class="icon-button small" id="zoom-out-button" type="button" aria-label="缩小">−</button>
+              <span class="zoom-label" id="zoom-label">100%</span>
+              <button class="icon-button small" id="zoom-in-button" type="button" aria-label="放大">＋</button>
+              <span class="toolbar-divider"></span>
+              <button class="button button-quiet button-small" id="center-button" type="button">居中</button>
+            </div>
+            <div class="history-actions hidden" id="history-actions">
+              <label class="search-field"><span aria-hidden="true">⌕</span><input id="history-search" type="search" placeholder="搜索提示词、模型或 API" /></label>
+            </div>
+          </div>
+
+          <div class="canvas-view" id="canvas-view">
+            <div class="canvas-board" id="canvas-board" aria-label="无限画布">
+              <div class="canvas-world" id="canvas-world">
+                <div class="canvas-items" id="canvas-items"></div>
+              </div>
+              <div class="canvas-empty" id="canvas-empty">
+                <div class="empty-art" aria-hidden="true"><span></span><span></span><span></span><b>✳</b></div>
+                <h2>从一个想法开始</h2>
+                <p>输入提示词，选择 API，生成结果会出现在这张画布上。</p>
+              </div>
+              <div class="canvas-hint"><span class="mouse-icon" aria-hidden="true"></span>拖动画布 · 滚轮缩放</div>
+            </div>
+            <div class="queue-status hidden" id="queue-status"></div>
+          </div>
+
+          <div class="history-view hidden" id="history-view">
+            <div class="history-page-heading">
+              <div><p class="eyebrow">生成记录</p><h2>你的每一次灵感</h2></div>
+              <span id="history-total-label" class="history-total-label">0 条记录</span>
+            </div>
+            <div class="history-grid" id="history-grid"></div>
+          </div>
+
+          <section class="composer" id="composer">
+            <div class="composer-topline">
+              <div class="composer-label"><span class="sparkle">✳</span> 创作提示词</div>
+              <div class="composer-tip">Shift + Enter 换行</div>
+            </div>
+            <textarea id="prompt-input" rows="2" maxlength="32000" placeholder="描述你想生成的画面……"></textarea>
+            <div class="composer-options">
+              <details class="advanced-options">
+                <summary>生成参数 <span class="chevron">⌄</span></summary>
+                <div class="advanced-panel">
+                  <label>负面提示词<input id="negative-input" type="text" placeholder="可选，描述希望避免的内容" /></label>
+                  <label>尺寸<select id="size-input"><option value="1024x1024">正方形 · 1024 × 1024</option><option value="1536x1024">横向 · 1536 × 1024</option><option value="1024x1536">纵向 · 1024 × 1536</option><option value="auto">自动</option></select></label>
+                  <label>每个 API 数量<input id="count-input" type="number" min="1" max="8" value="1" /></label>
+                </div>
+              </details>
+              <div class="composer-submit">
+                <span class="selected-count" id="selected-count">0 个 API 已选</span>
+                <button class="button button-primary generate-button" id="generate-button" type="button"><span class="button-spark">✳</span> 开始生成 <span class="shortcut">↵</span></button>
+              </div>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <dialog class="modal" id="api-modal">
+      <form id="api-form" method="dialog">
+        <div class="modal-heading">
+          <div><p class="eyebrow">服务连接</p><h2 id="api-modal-title">添加 API 服务</h2></div>
+          <button class="icon-button" id="close-api-modal" type="button" aria-label="关闭">×</button>
+        </div>
+        <label class="form-label">服务名称<input name="name" id="api-name" required maxlength="48" placeholder="例如 我的绘图服务" /></label>
+        <label class="form-label">API 根地址<input name="baseUrl" id="api-base-url" required type="url" placeholder="https://api.example.com" autocomplete="url" /></label>
+        <p class="form-help">填写服务根地址即可。系统会自动探测常见接口路径，例如 /v1。</p>
+        <div class="form-row">
+          <label class="form-label">调用格式<select name="adapter" id="api-adapter"><option value="openai">OpenAI 兼容格式</option><option value="gemini">Gemini 原生格式</option></select></label>
+          <label class="form-label">并发上限<input name="concurrency" id="api-concurrency" type="number" min="1" max="8" value="2" /></label>
+        </div>
+        <label class="form-label">API 凭据 <span class="optional-label">可选</span><input name="credential" id="api-credential" type="password" autocomplete="new-password" placeholder="服务要求认证时填写" /></label>
+        <p class="form-help credential-help">凭据只保存在本地服务进程内存中，不写入画布、导出文件或浏览器存储。重启服务后需要重新填写。</p>
+        <div class="modal-error hidden" id="api-form-error"></div>
+        <div class="modal-actions"><button class="button button-quiet" id="cancel-api-modal" type="button">取消</button><button class="button button-primary" id="save-api-button" type="submit">保存服务</button></div>
+      </form>
+    </dialog>
+
+    <div class="toast-region" id="toast-region" aria-live="polite"></div>
+  </body>
+</html>

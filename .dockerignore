@@ -1,0 +1,15 @@
+.git
+.gitignore
+.idea
+.agents
+.codex
+node_modules
+test
+docs
+*.log
+Dockerfile*
+docker-compose*.yml
+docker-compose*.yaml
+compose*.yml
+compose*.yaml
+README.md
