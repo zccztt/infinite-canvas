@@ -134,30 +134,56 @@ async function listModels(provider) {
     : listOpenAiModels(provider, credential);
 }
 
-async function generateOpenAi(provider, model, prompt, negativePrompt, size, signal, credential) {
+function normalizeQuality(value) {
+  return ['fast', 'standard', 'hd'].includes(value) ? value : 'standard';
+}
+
+async function generateOpenAi(provider, model, prompt, negativePrompt, size, quality, signal, credential) {
   const root = provider.routePrefix || `${provider.baseUrl}/v1`;
   const finalPrompt = negativePrompt ? `${prompt}\n\nAvoid: ${negativePrompt}` : prompt;
-  const response = await fetch(`${root}/images/generations`, {
+  const body = { model, prompt: finalPrompt, n: 1, size: size || '1024x1024' };
+  const qualityMap = /dall[-_ ]?e[-_ ]?3/i.test(model)
+    ? { fast: 'standard', standard: null, hd: 'hd' }
+    : { fast: 'low', standard: 'medium', hd: 'high' };
+  // The standard mode uses the API's medium quality when supported. A single
+  // compatibility retry below keeps older gateways on their legacy defaults.
+  const normalizedQuality = normalizeQuality(quality);
+  if (qualityMap[normalizedQuality]) body.quality = qualityMap[normalizedQuality];
+  const requestOptions = {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authorization(provider, credential) },
-    body: JSON.stringify({ model, prompt: finalPrompt, n: 1, size: size || '1024x1024' }),
     signal: requestSignal(signal, 180000),
     redirect: 'error',
-  });
+  };
+  let response = await fetch(`${root}/images/generations`, { ...requestOptions, body: JSON.stringify(body) });
+  if (!response.ok && body.quality && [400, 422].includes(response.status)) {
+    // Some older compatible gateways reject the optional quality field. Retry
+    // once with the legacy request shape instead of failing the whole job.
+    await response.arrayBuffer().catch(() => {});
+    delete body.quality;
+    response = await fetch(`${root}/images/generations`, { ...requestOptions, body: JSON.stringify(body) });
+  }
   if (!response.ok) await responseError(response, credential);
   const images = normalizeImageResults(await response.json());
   if (!images.length) throw new Error('生图接口返回成功，但没有识别到图片数据。');
   return resolveImages(images, signal);
 }
 
-async function generateGemini(provider, model, prompt, negativePrompt, size, signal, credential) {
+async function generateGemini(provider, model, prompt, negativePrompt, size, quality, signal, credential) {
   if (!credential) throw new Error('该服务需要 API 凭据，请编辑服务并填写凭据。');
   const ratio = size === '1536x1024' ? '3:2 landscape' : size === '1024x1536' ? '2:3 portrait' : '1:1 square';
   const finalPrompt = [prompt, negativePrompt ? `Avoid these elements: ${negativePrompt}` : '', `Use a ${ratio} composition.`].filter(Boolean).join('\n\n');
+  quality = normalizeQuality(quality);
+  const aspectRatio = size === '1536x1024' ? '3:2' : size === '1024x1536' ? '2:3' : '1:1';
+  const imageSize = quality === 'hd' ? '2K' : '1K';
   const response = await fetch(`${provider.routePrefix || `${normalizeBaseUrl(provider.baseUrl)}/v1beta`}/interactions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authorization(provider, credential), 'Api-Revision': '2026-05-20' },
-    body: JSON.stringify({ model, input: [{ type: 'text', text: finalPrompt }] }),
+    body: JSON.stringify({
+      model,
+      input: [{ type: 'text', text: finalPrompt }],
+      response_format: { type: 'image', aspect_ratio: aspectRatio, image_size: imageSize },
+    }),
     signal: requestSignal(signal, 180000),
     redirect: 'error',
   });
@@ -169,18 +195,16 @@ async function generateGemini(provider, model, prompt, negativePrompt, size, sig
 }
 
 async function resolveImages(images, signal) {
-  const resolved = [];
-  for (const image of images) {
+  return Promise.all(images.map(async (image) => {
     if (image.base64) {
-      resolved.push({ base64: image.base64, mimeType: image.mimeType || 'image/png' });
-      continue;
+      return { base64: image.base64, mimeType: image.mimeType || 'image/png' };
     }
-    if (!image.url) continue;
+    if (!image.url) return null;
     let url;
     try {
       url = new URL(image.url);
     } catch {
-      continue;
+      return null;
     }
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
       throw new Error('API 返回了带访问参数的图片地址。请改用 Base64 图片响应格式。');
@@ -191,9 +215,8 @@ async function resolveImages(images, signal) {
     if (!contentType.startsWith('image/')) throw new Error('API 返回的图片地址不是图片内容。');
     const bytes = Buffer.from(await response.arrayBuffer());
     if (bytes.length > 50 * 1024 * 1024) throw new Error('生成图片超过 50 MB，已停止保存。');
-    resolved.push({ base64: bytes.toString('base64'), mimeType: contentType.split(';')[0] });
-  }
-  return resolved;
+    return { base64: bytes.toString('base64'), mimeType: contentType.split(';')[0] };
+  })).then((images) => images.filter(Boolean));
 }
 
 function releaseProviderSlot(providerId) {
@@ -289,8 +312,8 @@ export async function generateWithProvider(input, signal) {
   try {
     const credential = providerCredentials.get(provider.id) || '';
     return provider.adapter === 'gemini'
-      ? await generateGemini(provider, model, prompt, negativePrompt, input.size, signal, credential)
-      : await generateOpenAi(provider, model, prompt, negativePrompt, input.size, signal, credential);
+      ? await generateGemini(provider, model, prompt, negativePrompt, input.size, input.quality, signal, credential)
+      : await generateOpenAi(provider, model, prompt, negativePrompt, input.size, input.quality, signal, credential);
   } finally {
     release();
   }

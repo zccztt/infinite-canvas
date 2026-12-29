@@ -10,10 +10,13 @@ const memoryAssets = new Map();
 const pendingJobs = [];
 const activeCounts = new Map();
 const activeControllers = new Map();
+const dateFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const HISTORY_RENDER_LIMIT = 120;
 let editingApiId = null;
 let state = loadState();
 let dragState = null;
 let saveTimer = 0;
+let historyRenderLimit = HISTORY_RENDER_LIMIT;
 
 const $ = (selector) => document.querySelector(selector);
 const apiList = $('#api-list');
@@ -85,10 +88,19 @@ function sanitizeApi(api) {
       selectedModel,
       routePrefix,
       modelStatus: '',
+      metrics: sanitizeMetrics(api.metrics),
     };
   } catch {
     return null;
   }
+}
+
+function sanitizeMetrics(metrics) {
+  if (!metrics || typeof metrics !== 'object') return { completed: 0, failed: 0, totalDurationMs: 0, avgDurationMs: 0 };
+  const completed = Math.max(0, Math.floor(finiteNumber(metrics.completed, 0)));
+  const failed = Math.max(0, Math.floor(finiteNumber(metrics.failed, 0)));
+  const totalDurationMs = Math.max(0, finiteNumber(metrics.totalDurationMs, 0));
+  return { completed, failed, totalDurationMs, avgDurationMs: totalDurationMs / Math.max(1, completed) };
 }
 
 function validCanvasItem(item) {
@@ -112,8 +124,8 @@ function persist() {
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
     try {
-      const safeApis = state.apis.map(({ id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix }) => ({
-        id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix,
+      const safeApis = state.apis.map(({ id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix, metrics }) => ({
+        id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix, metrics: sanitizeMetrics(metrics),
       }));
       localStorage.setItem(STORAGE_KEY, JSON.stringify({ apis: safeApis, items: state.items, history: state.history, viewport: state.viewport }));
     } catch {
@@ -122,13 +134,16 @@ function persist() {
   }, 120);
 }
 
-async function writeAsset(blob) {
+function writeAsset(blob) {
   const id = crypto.randomUUID();
+  memoryAssets.set(id, blob);
+  void persistAsset(id, blob).catch(() => {});
+  return id;
+}
+
+async function persistAsset(id, blob) {
   const db = await dbPromise;
-  if (!db) {
-    memoryAssets.set(id, blob);
-    return id;
-  }
+  if (!db) return;
   await new Promise((resolve, reject) => {
     const transaction = db.transaction('assets', 'readwrite');
     transaction.objectStore('assets').put({ id, blob, createdAt: Date.now() });
@@ -136,7 +151,6 @@ async function writeAsset(blob) {
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error || new Error('图片保存失败。'));
   });
-  return id;
 }
 
 async function readAsset(id) {
@@ -238,6 +252,8 @@ function renderApis() {
       : `<input data-action="manual-model-input" data-id="${html(api.id)}" aria-label="手动填写模型 ID" placeholder="模型列表未获取，可手动输入" />`;
     const credentialText = credentialStatus.get(api.id) ? '凭据在本地服务内存中' : '尚未设置凭据';
     const status = api.modelStatus ? `<div class="api-status ${api.modelStatus.kind}">${html(api.modelStatus.text)}</div>` : '';
+    const metrics = sanitizeMetrics(api.metrics);
+    const performanceText = metrics.completed ? `平均 ${(metrics.avgDurationMs / 1000).toFixed(1)} 秒 · 成功 ${metrics.completed}` : '等待首个出图结果';
     return `<article class="api-card ${api.enabled ? '' : 'is-disabled'}" data-api-card="${html(api.id)}">
       <div class="api-card-top">
         <input class="api-select" data-action="select-api" data-id="${html(api.id)}" type="checkbox" ${api.selected ? 'checked' : ''} ${api.enabled ? '' : 'disabled'} aria-label="选择 ${html(api.name)} 用于生成" />
@@ -247,6 +263,7 @@ function renderApis() {
       <div class="api-model-row">${modelControl}<button class="model-refresh" data-action="refresh-api" data-id="${html(api.id)}" type="button" title="获取模型">↻</button></div>
       ${api.models.length ? '' : `<div class="manual-model-row"><button data-action="add-model" data-id="${html(api.id)}" type="button">添加模型 ID</button></div>`}
       ${status}
+      <div class="api-performance">${html(performanceText)}</div>
       <div class="api-card-bottom"><span class="credential-state ${credentialStatus.get(api.id) ? 'is-set' : ''}">${credentialText}</span><div class="api-mini-actions"><label class="concurrency-label" title="此 API 的独立并发上限">并发 <input class="api-concurrency" data-action="concurrency" data-id="${html(api.id)}" type="number" min="${Math.max(1, activeCounts.get(api.id) || 1)}" max="8" value="${api.concurrency}" aria-label="${html(api.name)} 并发上限" /></label><button data-action="edit-api" data-id="${html(api.id)}" type="button">设置</button><button data-action="remove-api" data-id="${html(api.id)}" type="button">移除</button></div></div>
     </article>`;
   }).join('');
@@ -257,12 +274,22 @@ function renderCanvas() {
   canvasWorld.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
   $('#zoom-label').textContent = `${Math.round(scale * 100)}%`;
   $('#canvas-empty').classList.toggle('hidden', state.items.length > 0);
-  canvasItems.innerHTML = state.items.map((item) => `<article class="canvas-card" data-item-id="${html(item.id)}" style="left:${Number(item.x) || 0}px;top:${Number(item.y) || 0}px">
+  canvasItems.innerHTML = state.items.map(canvasItemMarkup).join('');
+  for (const item of state.items) attachImage(item.id, `[data-image-holder="${cssEscape(item.id)}"]`);
+}
+
+function canvasItemMarkup(item) {
+  return `<article class="canvas-card" data-item-id="${html(item.id)}" style="left:${Number(item.x) || 0}px;top:${Number(item.y) || 0}px">
     <header class="canvas-card-head" data-drag-handle="true"><span class="card-kind-icon">✳</span><span class="canvas-card-title">${html(item.apiName || '生成图片')} · ${html(item.model || '')}</span><button class="card-action" data-action="download-item" data-id="${html(item.id)}" type="button" title="下载图片">↓</button><button class="card-action" data-action="remove-item" data-id="${html(item.id)}" type="button" title="从画布移除">×</button></header>
     <div class="canvas-card-image" data-image-holder="${html(item.id)}"><span>加载图片…</span></div>
     <div class="canvas-card-copy"><div class="canvas-card-prompt" title="${html(item.prompt)}">${html(item.prompt)}</div><div class="canvas-card-meta"><span>${html(item.apiName || 'API')}</span><span class="meta-dot"></span><span>${html(formatDate(item.createdAt))}</span></div></div>
-  </article>`).join('');
-  for (const item of state.items) attachImage(item.id, `[data-image-holder="${cssEscape(item.id)}"]`);
+  </article>`;
+}
+
+function appendCanvasItem(item) {
+  canvasItems.insertAdjacentHTML('beforeend', canvasItemMarkup(item));
+  $('#canvas-empty').classList.add('hidden');
+  attachImage(item.id, `[data-image-holder="${cssEscape(item.id)}"]`);
 }
 
 async function attachImage(id, selector) {
@@ -312,8 +339,11 @@ async function attachRecentImage(entryId, assetId) {
 
 function renderHistoryGrid() {
   const query = ($('#history-search')?.value || '').trim().toLowerCase();
-  const entries = state.history.filter((entry) => !query || `${entry.prompt} ${entry.apiName} ${entry.model}`.toLowerCase().includes(query));
-  $('#history-total-label').textContent = `${entries.length} 条记录`;
+  const matchingEntries = state.history.filter((entry) => !query || `${entry.prompt} ${entry.apiName} ${entry.model}`.toLowerCase().includes(query));
+  const entries = matchingEntries.slice(0, historyRenderLimit);
+  $('#history-total-label').textContent = matchingEntries.length > entries.length
+    ? `${matchingEntries.length} 条记录，已显示 ${entries.length} 条`
+    : `${matchingEntries.length} 条记录`;
   if (!entries.length) {
     $('#history-grid').innerHTML = '<div class="history-empty"><strong>这里还没有匹配的记录</strong>完成生图后，图片和调用信息会自动保存在这里。</div>';
     return;
@@ -325,7 +355,7 @@ function renderHistoryGrid() {
       <div class="history-card-state ${html(entry.status)}">${html(statusLabel(entry.status))}</div>
       ${entry.error ? `<div class="history-card-error" title="${html(entry.error)}">${html(entry.error)}</div>` : ''}
       <div class="history-card-actions">${entry.assetId ? `<button data-action="restore-history" data-id="${html(entry.id)}" type="button">放到画布</button><button data-action="download-history" data-id="${html(entry.id)}" type="button">下载图片</button>` : ''}<button data-action="retry-history" data-id="${html(entry.id)}" type="button">重新生成</button></div>
-    </div></article>`).join('');
+  </div></article>`).join('') + (matchingEntries.length > entries.length ? '<button class="history-load-more" data-action="load-more-history" type="button">加载更多记录</button>' : '');
   for (const entry of entries) {
     if (entry.assetId) attachHistoryImage(entry.id, entry.assetId);
   }
@@ -362,7 +392,7 @@ function formatDate(value) {
   if (!value) return '刚刚';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '刚刚';
-  return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date);
+  return dateFormatter.format(date);
 }
 
 function updateQueueStatus() {
@@ -477,15 +507,19 @@ function submitGeneration() {
     return;
   }
   const count = clamp(Number($('#count-input').value) || 1, 1, 8);
+  const dispatchMode = $('#dispatch-mode').value;
   const batchId = crypto.randomUUID();
   const promptOptions = {
     prompt,
     negativePrompt: $('#negative-input').value.trim(),
     size: $('#size-input').value,
+    quality: $('#quality-input').value,
     createdAt: new Date().toISOString(),
   };
-  for (const preferredApi of selectedApis) {
-    for (let index = 0; index < count; index += 1) {
+  const jobs = dispatchMode === 'per-api'
+    ? selectedApis.flatMap((preferredApi) => Array.from({ length: count }, () => ({ preferredApi })))
+    : Array.from({ length: count }, () => ({ preferredApi: selectedApis[0] }));
+  for (const { preferredApi } of jobs) {
       const historyId = crypto.randomUUID();
       const job = {
         id: crypto.randomUUID(),
@@ -496,8 +530,7 @@ function submitGeneration() {
         ...promptOptions,
       };
       pendingJobs.push(job);
-      state.history.unshift({ id: historyId, batchId, apiId: preferredApi.id, prompt, negativePrompt: promptOptions.negativePrompt, size: promptOptions.size, apiName: preferredApi.name, model: preferredApi.selectedModel, status: 'queued', createdAt: promptOptions.createdAt, assetId: '', error: '' });
-    }
+      state.history.unshift({ id: historyId, batchId, apiId: preferredApi.id, prompt, negativePrompt: promptOptions.negativePrompt, size: promptOptions.size, quality: promptOptions.quality, apiName: preferredApi.name, model: preferredApi.selectedModel, status: 'queued', createdAt: promptOptions.createdAt, assetId: '', error: '' });
   }
   $('#prompt-input').value = '';
   persist();
@@ -527,7 +560,6 @@ function pumpQueue() {
       activeControllers.set(job.id, { controller, batchId: job.batchId, apiId: api.id });
       persist();
       renderRecentHistory();
-      renderHistoryGrid();
       updateQueueStatus();
       runJob(job, api, controller.signal).finally(() => {
         activeControllers.delete(job.id);
@@ -543,31 +575,37 @@ function pumpQueue() {
 async function runJob(job, api, signal) {
   const history = state.history.find((entry) => entry.id === job.historyId);
   if (!history) return;
+  const startedAt = performance.now();
   try {
     const outputs = await generateImage(api, { ...job, signal });
     let firstAssetId = '';
     for (const output of outputs) {
       const blob = await outputToBlob(output, signal);
-      const assetId = await writeAsset(blob);
+      const assetId = writeAsset(blob);
       if (!firstAssetId) firstAssetId = assetId;
-      addCanvasResult({ job, api, assetId });
+      const item = addCanvasResult({ job, api, assetId });
+      appendCanvasItem(item);
+      renderRecentHistory();
     }
+    recordApiMetric(api, performance.now() - startedAt, true);
     history.status = 'success';
     history.apiName = api.name;
     history.model = api.selectedModel;
     history.assetId = firstAssetId;
     history.error = '';
     persist();
-    render();
+    renderRecentHistory();
+    if (state.activeView === 'history') renderHistoryGrid();
   } catch (error) {
     const cancelled = signal.aborted || error?.name === 'AbortError';
     history.status = cancelled ? 'cancelled' : 'failed';
     history.apiName = api.name;
     history.model = api.selectedModel;
     history.error = cancelled ? '任务已取消' : safeErrorMessage(error);
+    recordApiMetric(api, performance.now() - startedAt, false);
     persist();
     renderRecentHistory();
-    renderHistoryGrid();
+    if (state.activeView === 'history') renderHistoryGrid();
     if (!cancelled) toast(`${api.name} 生成失败：${history.error}`, 'error');
   }
 }
@@ -609,6 +647,19 @@ function addCanvasResult({ job, api, assetId }) {
     y: centerY - 135 + (index % 4) * 28,
   };
   state.items.push(item);
+  return item;
+}
+
+function recordApiMetric(api, durationMs, succeeded) {
+  const metrics = sanitizeMetrics(api.metrics);
+  if (succeeded) {
+    metrics.completed += 1;
+    metrics.totalDurationMs += Math.max(0, durationMs);
+  } else {
+    metrics.failed += 1;
+  }
+  metrics.avgDurationMs = metrics.totalDurationMs / Math.max(1, metrics.completed);
+  api.metrics = metrics;
 }
 
 function cancelRemainingJobs() {
@@ -626,6 +677,7 @@ function cancelRemainingJobs() {
 
 function setView(view) {
   state.activeView = view;
+  historyRenderLimit = HISTORY_RENDER_LIMIT;
   updateView();
   if (view === 'history') renderHistoryGrid();
   persist();
@@ -678,6 +730,8 @@ function retryHistory(entryId) {
   if (!entry) return;
   $('#prompt-input').value = entry.prompt;
   $('#negative-input').value = entry.negativePrompt || '';
+  if ($('#quality-input')) $('#quality-input').value = entry.quality || 'standard';
+  if ($('#size-input')) $('#size-input').value = entry.size || '1024x1024';
   if (entry.apiId) {
     const currentlySelected = state.apis.some((api) => api.selected && api.enabled);
     for (const api of state.apis) api.selected = api.enabled && (api.id === entry.apiId || (currentlySelected && api.selected));
@@ -920,6 +974,11 @@ canvasItems.addEventListener('click', (event) => {
 $('#history-grid').addEventListener('click', (event) => {
   const button = event.target.closest('[data-action]');
   if (!button) return;
+  if (button.dataset.action === 'load-more-history') {
+    historyRenderLimit += HISTORY_RENDER_LIMIT;
+    renderHistoryGrid();
+    return;
+  }
   const entry = state.history.find((item) => item.id === button.dataset.id);
   if (!entry) return;
   if (button.dataset.action === 'restore-history') restoreHistory(entry.id);
@@ -957,7 +1016,10 @@ $('#refresh-all-button').addEventListener('click', () => Promise.all(state.apis.
 $('#queue-status').addEventListener('click', (event) => {
   if (event.target.closest('[data-action="cancel-jobs"]')) cancelRemainingJobs();
 });
-$('#history-search').addEventListener('input', renderHistoryGrid);
+$('#history-search').addEventListener('input', () => {
+  historyRenderLimit = HISTORY_RENDER_LIMIT;
+  renderHistoryGrid();
+});
 $('#export-button').addEventListener('click', exportWorkspace);
 $('#import-button').addEventListener('click', () => $('#import-file').click());
 $('#import-file').addEventListener('change', (event) => {

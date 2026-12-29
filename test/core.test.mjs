@@ -56,6 +56,15 @@ test('leaves a job queued when every selected API is at its limit', () => {
   assert.equal(selected, null);
 });
 
+test('uses observed provider latency when choosing between equally available APIs', () => {
+  const apis = [
+    { id: 'slow-api', enabled: true, selectedModel: 'model-a', concurrency: 2, metrics: { completed: 2, failed: 0, avgDurationMs: 90000 } },
+    { id: 'fast-api', enabled: true, selectedModel: 'model-b', concurrency: 2, metrics: { completed: 2, failed: 0, avgDurationMs: 8000 } },
+  ];
+  const selected = chooseApiForJob({ apiIds: ['slow-api', 'fast-api'], preferredApiId: 'slow-api' }, apis, new Map());
+  assert.equal(selected.id, 'fast-api');
+});
+
 test('redacts credentials from errors', () => {
   assert.equal(safeErrorMessage(new Error('bad credential secret-value'), 'secret-value'), 'bad credential [已隐藏]');
 });
@@ -79,5 +88,23 @@ test('server-side provider slots enforce each provider concurrency limit', async
   } finally {
     globalThis.fetch = previousFetch;
     removeProvider('test-provider-limit');
+  }
+});
+
+test('sends the fast quality mode to OpenAI-compatible image APIs', async () => {
+  const previousFetch = globalThis.fetch;
+  let requestBody;
+  globalThis.fetch = async (_url, options) => {
+    requestBody = JSON.parse(options.body);
+    return new Response(JSON.stringify({ data: [{ b64_json: 'YWJj' }] }), { headers: { 'Content-Type': 'application/json' } });
+  };
+
+  try {
+    configureProvider({ id: 'test-provider-quality', name: 'Test', baseUrl: 'https://images.example.test', adapter: 'openai', enabled: true, concurrency: 1 });
+    await generateWithProvider({ apiId: 'test-provider-quality', model: 'test-model', prompt: 'synthetic test', quality: 'fast' }, new AbortController().signal);
+    assert.equal(requestBody.quality, 'low');
+  } finally {
+    globalThis.fetch = previousFetch;
+    removeProvider('test-provider-quality');
   }
 });

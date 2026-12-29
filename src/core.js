@@ -71,12 +71,26 @@ export function chooseApiForJob(job, apis, activeCounts) {
   );
   if (!eligible.length) return null;
 
+  const score = (api) => {
+    const concurrency = Math.max(1, Number(api.concurrency) || 1);
+    const loadRatio = (activeCounts.get(api.id) || 0) / concurrency;
+    const metrics = api.metrics || {};
+    const averageDuration = Number(metrics.avgDurationMs);
+    const failureCount = Number(metrics.failed) || 0;
+    const completedCount = Number(metrics.completed) || 0;
+    const failureRate = failureCount / Math.max(1, failureCount + completedCount);
+    // Keep load as the primary signal, then prefer providers that have been
+    // faster and more reliable in this workspace. Unknown providers remain tied.
+    const latencyPenalty = Number.isFinite(averageDuration) ? Math.min(averageDuration / 1000, 120) * 0.12 : 0;
+    return loadRatio * 100 + latencyPenalty + failureRate * 30;
+  };
+
   eligible.sort((a, b) => {
-    const loadA = (activeCounts.get(a.id) || 0) / Math.max(1, Number(a.concurrency) || 1);
-    const loadB = (activeCounts.get(b.id) || 0) / Math.max(1, Number(b.concurrency) || 1);
+    const scoreDelta = score(a) - score(b);
+    if (Math.abs(scoreDelta) > 0.001) return scoreDelta;
     if (a.id === job.preferredApiId) return -1;
     if (b.id === job.preferredApiId) return 1;
-    return loadA - loadB;
+    return 0;
   });
   return eligible[0];
 }

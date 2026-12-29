@@ -114,7 +114,9 @@
                 <div class="advanced-panel">
                   <label>负面提示词<input id="negative-input" type="text" placeholder="可选，描述希望避免的内容" /></label>
                   <label>尺寸<select id="size-input"><option value="1024x1024">正方形 · 1024 × 1024</option><option value="1536x1024">横向 · 1536 × 1024</option><option value="1024x1536">纵向 · 1024 × 1536</option><option value="auto">自动</option></select></label>
-                  <label>每个 API 数量<input id="count-input" type="number" min="1" max="8" value="1" /></label>
+                  <label>速度<select id="quality-input"><option value="fast">速度优先 · 低质量</option><option value="standard" selected>标准</option><option value="hd">高清 · 高质量</option></select></label>
+                  <label>分发方式<select id="dispatch-mode"><option value="balanced" selected>极速分发 · 总数量</option><option value="per-api">逐个 API · 每个数量</option></select></label>
+                  <label>数量<input id="count-input" type="number" min="1" max="8" value="1" /></label>
                 </div>
               </details>
               <div class="composer-submit">

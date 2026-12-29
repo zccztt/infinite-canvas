@@ -27,6 +27,7 @@ export async function generateImage(api, job) {
     prompt: job.prompt,
     negativePrompt: job.negativePrompt || '',
     size: job.size || '1024x1024',
+    quality: job.quality || 'standard',
   }, job.signal);
   if (!Array.isArray(result.images) || !result.images.length) throw new Error('本地服务没有收到图片结果。');
   return result.images;
