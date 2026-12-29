@@ -1,5 +1,6 @@
 import { chooseApiForJob, normalizeBaseUrl, safeErrorMessage } from './core.js';
 import { generateImage, listModels } from './api-adapters.js';
+import { createCanvas, findCanvas, insertNode, loadCanvases, recordNodeMove, removeNode, replayNodeEdit, serializeCanvases } from './canvas-workspace.js';
 
 const STORAGE_KEY = 'infinite-canvas.workspace.v1';
 const DB_NAME = 'infinite-canvas.assets.v1';
@@ -13,16 +14,28 @@ const activeControllers = new Map();
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const HISTORY_RENDER_LIMIT = 120;
 let editingApiId = null;
+let localIdSequence = 0;
 let state = loadState();
 let dragState = null;
 let saveTimer = 0;
 let historyRenderLimit = HISTORY_RENDER_LIMIT;
+let composerReference = null;
+let composerSourceItemId = '';
+let imageDetailSource = null;
+let importingWorkspace = false;
+const canvasDrafts = new Map();
 
 const $ = (selector) => document.querySelector(selector);
 const apiList = $('#api-list');
 const canvasBoard = $('#canvas-board');
 const canvasWorld = $('#canvas-world');
+const canvasLinks = $('#canvas-links');
 const canvasItems = $('#canvas-items');
+
+function createLocalId(prefix = 'id') {
+  localIdSequence += 1;
+  return `${prefix}-${Date.now().toString(36)}-${localIdSequence.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function openDatabase() {
   if (!('indexedDB' in window)) return Promise.resolve(null);
@@ -38,27 +51,21 @@ function openDatabase() {
 }
 
 function loadState() {
-  const empty = { apis: [], items: [], history: [], viewport: { x: 0, y: 0, scale: 1 } };
+  let parsed;
   try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
-    if (!parsed || typeof parsed !== 'object') return empty;
-    const apis = Array.isArray(parsed.apis) ? parsed.apis.map(sanitizeApi).filter(Boolean) : [];
-    const items = Array.isArray(parsed.items) ? parsed.items.filter(validCanvasItem).slice(0, 4000) : [];
-    const history = Array.isArray(parsed.history) ? parsed.history.filter(validHistoryItem).slice(0, 5000) : [];
-    const viewport = parsed.viewport || empty.viewport;
-    return {
-      apis,
-      items,
-      history,
-      viewport: {
-        x: finiteNumber(viewport.x, 0),
-        y: finiteNumber(viewport.y, 0),
-        scale: clamp(finiteNumber(viewport.scale, 1), 0.25, 2.2),
-      },
-    };
-  } catch {
-    return empty;
-  }
+    parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+  } catch { /* Start with an empty workspace if the saved data cannot be read. */ }
+  return readWorkspace(parsed);
+}
+
+function readWorkspace(data) {
+  const apis = Array.isArray(data?.apis) ? data.apis.map(sanitizeApi).filter(Boolean) : [];
+  const history = Array.isArray(data?.history) ? data.history.map(normalizeHistoryItem).filter(Boolean).slice(0, 5000) : [];
+  return { ...loadCanvases(data), apis, history, activeView: 'canvas' };
+}
+
+function activeCanvas() {
+  return findCanvas(state);
 }
 
 function sanitizeApi(api) {
@@ -77,7 +84,7 @@ function sanitizeApi(api) {
       if (candidate.origin === base.origin && candidate.pathname.startsWith(base.pathname.replace(/\/$/, ''))) routePrefix = candidate.toString().replace(/\/$/, '');
     }
     return {
-      id: String(api.id || crypto.randomUUID()),
+      id: String(api.id || createLocalId('provider')),
       name: String(api.name || 'API 服务').slice(0, 48),
       baseUrl,
       adapter,
@@ -103,12 +110,14 @@ function sanitizeMetrics(metrics) {
   return { completed, failed, totalDurationMs, avgDurationMs: totalDurationMs / Math.max(1, completed) };
 }
 
-function validCanvasItem(item) {
-  return item && typeof item.id === 'string' && typeof item.assetId === 'string' && typeof item.prompt === 'string';
-}
-
-function validHistoryItem(item) {
-  return item && typeof item.id === 'string' && typeof item.prompt === 'string' && typeof item.status === 'string';
+function normalizeHistoryItem(item) {
+  if (!item || typeof item.id !== 'string' || typeof item.prompt !== 'string' || typeof item.status !== 'string') return null;
+  const { id, prompt, status } = item;
+  const normalized = { id, prompt, status };
+  for (const field of ['batchId', 'canvasId', 'apiId', 'negativePrompt', 'size', 'quality', 'apiName', 'model', 'createdAt', 'assetId', 'referenceAssetId', 'referenceItemId', 'error']) {
+    if (typeof item[field] === 'string') normalized[field] = item[field];
+  }
+  return normalized;
 }
 
 function finiteNumber(value, fallback) {
@@ -122,34 +131,39 @@ function clamp(number, min, max) {
 
 function persist() {
   window.clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(() => {
-    try {
-      const safeApis = state.apis.map(({ id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix, metrics }) => ({
-        id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix, metrics: sanitizeMetrics(metrics),
-      }));
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ apis: safeApis, items: state.items, history: state.history, viewport: state.viewport }));
-    } catch {
-      toast('部分工作区信息无法保存，请检查浏览器存储空间。', 'error');
-    }
-  }, 120);
+  saveTimer = window.setTimeout(saveWorkspace, 120);
+}
+
+function saveWorkspace() {
+  window.clearTimeout(saveTimer);
+  saveTimer = 0;
+  try {
+    const apis = state.apis.map(({ id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix, metrics }) => ({
+      id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix, metrics: sanitizeMetrics(metrics),
+    }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...serializeCanvases(state), apis, history: state.history }));
+  } catch {
+    toast('部分工作区信息无法保存，请检查浏览器存储空间。', 'error');
+  }
 }
 
 function writeAsset(blob) {
-  const id = crypto.randomUUID();
+  const id = createLocalId('asset');
   memoryAssets.set(id, blob);
-  void persistAsset(id, blob).catch(() => {});
+  void persistAssets([[id, blob]]).catch(() => {});
   return id;
 }
 
-async function persistAsset(id, blob) {
+async function persistAssets(assets) {
   const db = await dbPromise;
-  if (!db) return;
+  if (!db || !assets.length) return;
   await new Promise((resolve, reject) => {
     const transaction = db.transaction('assets', 'readwrite');
-    transaction.objectStore('assets').put({ id, blob, createdAt: Date.now() });
     transaction.oncomplete = resolve;
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error || new Error('图片保存失败。'));
+    const store = transaction.objectStore('assets');
+    for (const [id, blob] of assets) store.put({ id, blob, createdAt: Date.now() });
   });
 }
 
@@ -204,14 +218,6 @@ async function localPost(path, payload) {
   return result;
 }
 
-async function refreshCredentialStatus() {
-  const response = await fetch('/api/providers/status', { cache: 'no-store' });
-  if (!response.ok) throw new Error('无法读取本地服务状态。');
-  const result = await response.json();
-  credentialStatus.clear();
-  for (const provider of result.providers || []) credentialStatus.set(provider.id, Boolean(provider.credentialSet));
-}
-
 async function syncProviderConfig(api) {
   try {
     const result = await localPost('/api/providers/configure', { api });
@@ -228,6 +234,7 @@ function adapterName(api) {
 
 function render() {
   renderApis();
+  renderCanvasPicker();
   renderCanvas();
   renderRecentHistory();
   renderHistoryGrid();
@@ -269,40 +276,197 @@ function renderApis() {
   }).join('');
 }
 
+function renderCanvasPicker() {
+  const picker = $('#canvas-select');
+  picker.replaceChildren(...state.canvases.map(({ id, name }) => new Option(name, id)));
+  picker.value = state.activeCanvasId;
+}
+
+function renderNodeEditControls() {
+  const canvas = activeCanvas();
+  $('#undo-button').disabled = canvas.undo.length === 0;
+  $('#redo-button').disabled = canvas.redo.length === 0;
+}
+
+function switchCanvas(id) {
+  const canvas = findCanvas(state, id);
+  if (!canvas) return;
+  if (id !== state.activeCanvasId) {
+    finishBoardDrag();
+    canvasDrafts.set(state.activeCanvasId, {
+      prompt: $('#prompt-input').value,
+      negativePrompt: $('#negative-input').value,
+      reference: composerReference,
+      sourceItemId: composerSourceItemId,
+    });
+    state.activeCanvasId = id;
+    const draft = canvasDrafts.get(id);
+    $('#prompt-input').value = draft?.prompt || '';
+    $('#negative-input').value = draft?.negativePrompt || '';
+    composerReference = draft?.reference || null;
+    composerSourceItemId = draft?.sourceItemId || '';
+    $('#reference-thumb').removeAttribute('src');
+    renderComposerReference();
+    imageDetailSource = null;
+    if ($('#image-detail-modal').open) $('#image-detail-modal').close();
+  }
+  $('#canvas-select').value = id;
+  setView('canvas');
+  renderCanvas();
+}
+
+function addCanvas() {
+  const canvas = createCanvas(createLocalId('canvas'), `画布 ${state.canvases.length + 1}`);
+  state.canvases.push(canvas);
+  renderCanvasPicker();
+  switchCanvas(canvas.id);
+}
+
+function editNodes(direction) {
+  if (state.activeView !== 'canvas' || dragState) return false;
+  if (!replayNodeEdit(activeCanvas(), direction)) return false;
+  persist();
+  renderCanvas();
+  return true;
+}
+
 function renderCanvas() {
-  const { x, y, scale } = state.viewport;
+  const { items, viewport: { x, y, scale } } = activeCanvas();
   canvasWorld.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
   $('#zoom-label').textContent = `${Math.round(scale * 100)}%`;
-  $('#canvas-empty').classList.toggle('hidden', state.items.length > 0);
-  canvasItems.innerHTML = state.items.map(canvasItemMarkup).join('');
-  for (const item of state.items) attachImage(item.id, `[data-image-holder="${cssEscape(item.id)}"]`);
+  $('#canvas-empty').classList.toggle('hidden', items.length > 0);
+  canvasItems.innerHTML = items.map(canvasItemMarkup).join('');
+  Array.from(canvasItems.children).forEach((card, index) => {
+    void attachImage(items[index].assetId, card.querySelector('[data-image-holder]'));
+  });
+  renderCanvasLinks();
+  renderNodeEditControls();
 }
 
 function canvasItemMarkup(item) {
   return `<article class="canvas-card" data-item-id="${html(item.id)}" style="left:${Number(item.x) || 0}px;top:${Number(item.y) || 0}px">
-    <header class="canvas-card-head" data-drag-handle="true"><span class="card-kind-icon">✳</span><span class="canvas-card-title">${html(item.apiName || '生成图片')} · ${html(item.model || '')}</span><button class="card-action" data-action="download-item" data-id="${html(item.id)}" type="button" title="下载图片">↓</button><button class="card-action" data-action="remove-item" data-id="${html(item.id)}" type="button" title="从画布移除">×</button></header>
-    <div class="canvas-card-image" data-image-holder="${html(item.id)}"><span>加载图片…</span></div>
-    <div class="canvas-card-copy"><div class="canvas-card-prompt" title="${html(item.prompt)}">${html(item.prompt)}</div><div class="canvas-card-meta"><span>${html(item.apiName || 'API')}</span><span class="meta-dot"></span><span>${html(formatDate(item.createdAt))}</span></div></div>
+    <header class="canvas-card-head"><span class="card-kind-icon">✳</span><span class="canvas-card-title">${html(item.apiName || '生成图片')} · ${html(item.model || '')}</span><button class="card-action" data-action="download-item" data-id="${html(item.id)}" type="button" title="下载图片">↓</button><button class="card-action" data-action="remove-item" data-id="${html(item.id)}" type="button" title="从画布移除">×</button></header>
+    <button class="canvas-card-image" data-image-holder="${html(item.id)}" data-action="show-details" data-id="${html(item.id)}" type="button" aria-label="查看图片和生成提示词"><span>加载图片…</span></button>
+    <div class="canvas-card-copy"><div class="canvas-card-prompt" title="${html(item.prompt)}">${html(item.prompt)}</div><div class="canvas-card-meta"><span>${html(item.apiName || 'API')}</span><span class="meta-dot"></span><span>${html(formatDate(item.createdAt))}</span></div><div class="canvas-card-actions"><button data-action="use-prompt" data-id="${html(item.id)}" type="button">用这段提示词</button><button data-action="use-reference" data-id="${html(item.id)}" type="button">以图续作</button></div></div>
   </article>`;
 }
 
-function appendCanvasItem(item) {
+function addCanvasNode(canvas, item) {
+  if (!insertNode(canvas, item)) return;
+  persist();
+  if (canvas.id !== state.activeCanvasId) return;
   canvasItems.insertAdjacentHTML('beforeend', canvasItemMarkup(item));
   $('#canvas-empty').classList.add('hidden');
-  attachImage(item.id, `[data-image-holder="${cssEscape(item.id)}"]`);
+  void attachImage(item.assetId, canvasItems.lastElementChild.querySelector('[data-image-holder]'));
+  renderCanvasLinks();
+  renderNodeEditControls();
 }
 
-async function attachImage(id, selector) {
-  const url = await assetUrl(state.items.find((item) => item.id === id)?.assetId);
-  const holder = document.querySelector(selector);
-  if (!holder || !url) {
-    if (holder) holder.textContent = '图片暂不可用';
+function renderCanvasLinks() {
+  const { items } = activeCanvas();
+  const itemsById = new Map(items.map((item) => [item.id, item]));
+  const links = items.map((item) => ({ item, parent: itemsById.get(item.parentItemId) })).filter(({ parent }) => parent);
+  if (!links.length) {
+    canvasLinks.replaceChildren();
+    canvasLinks.removeAttribute('viewBox');
+    canvasLinks.style.width = '0px';
+    canvasLinks.style.height = '0px';
+    return;
+  }
+  const points = links.flatMap(({ item, parent }) => [
+    { x: parent.x + 126, y: parent.y + 120 },
+    { x: item.x + 126, y: item.y + 120 },
+  ]);
+  const padding = 34;
+  const left = Math.min(...points.map((point) => point.x)) - padding;
+  const top = Math.min(...points.map((point) => point.y)) - padding;
+  const width = Math.max(1, Math.max(...points.map((point) => point.x)) - left + padding);
+  const height = Math.max(1, Math.max(...points.map((point) => point.y)) - top + padding);
+  canvasLinks.style.left = `${left}px`;
+  canvasLinks.style.top = `${top}px`;
+  canvasLinks.style.width = `${width}px`;
+  canvasLinks.style.height = `${height}px`;
+  canvasLinks.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  const paths = links.map(({ item, parent }) => {
+    const toRight = item.x >= parent.x;
+    const startX = parent.x + (toRight ? 252 : 0) - left;
+    const startY = parent.y + 120 - top;
+    const endX = item.x + (toRight ? 0 : 252) - left;
+    const endY = item.y + 120 - top;
+    const direction = endX >= startX ? 1 : -1;
+    const bend = Math.max(36, Math.abs(endX - startX) * 0.42);
+    return `<path d="M ${startX} ${startY} C ${startX + direction * bend} ${startY}, ${endX - direction * bend} ${endY}, ${endX} ${endY}" />`;
+  }).join('');
+  canvasLinks.innerHTML = paths;
+}
+
+async function attachImage(assetId, holder) {
+  const url = await assetUrl(assetId);
+  if (!holder?.isConnected) return;
+  if (!url) {
+    holder.textContent = '图片暂不可用';
     return;
   }
   const img = document.createElement('img');
   img.src = url;
-  img.alt = '生成结果';
+  img.alt = '点击查看图片和生成提示词';
   holder.replaceChildren(img);
+}
+
+function renderComposerReference() {
+  const chip = $('#reference-chip');
+  const image = $('#reference-thumb');
+  if (!composerReference) {
+    chip.classList.add('hidden');
+    image.removeAttribute('src');
+    $('#reference-label').textContent = '';
+    return;
+  }
+  chip.classList.remove('hidden');
+  const item = activeCanvas().items.find((entry) => entry.id === composerSourceItemId);
+  $('#reference-label').textContent = item?.prompt || composerReference.label || '画布参考图';
+  const reference = composerReference;
+  const { assetId } = reference;
+  void assetUrl(assetId).then((url) => {
+    if (composerReference === reference && url) image.src = url;
+  });
+}
+
+function clearComposerReference() {
+  composerReference = null;
+  composerSourceItemId = '';
+  renderComposerReference();
+}
+
+function applyItemToComposer(item, useReference = false, fromHistory = false) {
+  $('#prompt-input').value = item.prompt || '';
+  $('#negative-input').value = item.negativePrompt || '';
+  composerSourceItemId = fromHistory ? '' : item.id;
+  composerReference = useReference ? { assetId: item.assetId, label: item.prompt || '' } : null;
+  $('#reference-thumb').removeAttribute('src');
+  renderComposerReference();
+  setView('canvas');
+  $('#prompt-input').focus();
+  toast(useReference ? '提示词和参考图已放入创作区。' : '提示词已放入创作区。');
+}
+
+async function openImageDetails(itemId, fromHistory = false) {
+  const item = fromHistory
+    ? state.history.find((entry) => entry.id === itemId && entry.assetId)
+    : activeCanvas().items.find((entry) => entry.id === itemId);
+  if (!item) return;
+  const source = { id: item.id, fromHistory };
+  imageDetailSource = source;
+  $('#image-detail-title').textContent = `${item.apiName || '生成图片'} · ${item.model || '图片详情'}`;
+  $('#image-detail-prompt').textContent = item.prompt || '没有保存提示词。';
+  $('#image-detail-negative').textContent = item.negativePrompt || '';
+  $('#image-detail-negative-section').classList.toggle('hidden', !item.negativePrompt);
+  $('#image-detail-meta').textContent = `${formatDate(item.createdAt)}${item.referenceAssetId ? ' · 使用过参考图' : ''}`;
+  const url = await assetUrl(item.assetId);
+  if (imageDetailSource !== source || (!fromHistory && !activeCanvas().items.includes(item))) return;
+  if (url) $('#image-detail-preview').src = url;
+  else $('#image-detail-preview').removeAttribute('src');
+  $('#image-detail-modal').showModal();
 }
 
 function cssEscape(value) {
@@ -320,7 +484,7 @@ function renderRecentHistory() {
   $('#recent-history').innerHTML = recent.map((entry) => `<button class="recent-item" data-action="open-history" data-id="${html(entry.id)}" type="button">
     <span class="recent-thumb" data-recent-image="${html(entry.id)}">${entry.status === 'success' ? '✳' : '·'}</span>
     <span class="recent-text"><span class="recent-prompt">${html(entry.prompt || '空提示词')}</span><span class="recent-sub">${html(entry.apiName || '等待调度')} · ${formatDate(entry.createdAt)}</span></span>
-    <span class="history-status-dot ${entry.status}" title="${html(statusLabel(entry.status))}"></span>
+    <span class="history-status-dot ${html(entry.status)}" title="${html(statusLabel(entry.status))}"></span>
   </button>`).join('');
   for (const entry of recent) {
     if (entry.assetId) attachRecentImage(entry.id, entry.assetId);
@@ -349,7 +513,7 @@ function renderHistoryGrid() {
     return;
   }
   $('#history-grid').innerHTML = entries.map((entry) => `<article class="history-card" data-history-card="${html(entry.id)}">
-    <div class="history-image" data-history-image="${html(entry.id)}">${entry.status === 'success' ? '加载图片…' : html(statusLabel(entry.status))}</div>
+    <button class="history-image" data-history-image="${html(entry.id)}" data-action="show-history-details" data-id="${html(entry.id)}" type="button" aria-label="查看生成图片和提示词" ${entry.status === 'success' ? '' : 'disabled'}>${entry.status === 'success' ? '加载图片…' : html(statusLabel(entry.status))}</button>
     <div class="history-card-body"><div class="history-card-prompt" title="${html(entry.prompt)}">${html(entry.prompt || '空提示词')}</div>
       <div class="history-card-meta"><span>${html(entry.apiName || '等待调度')}</span><span>·</span><span>${html(entry.model || '')}</span><span>·</span><span>${formatDate(entry.createdAt)}</span></div>
       <div class="history-card-state ${html(entry.status)}">${html(statusLabel(entry.status))}</div>
@@ -442,7 +606,7 @@ async function saveApiFromForm(event) {
     const changedAdapter = existing && (existing.adapter !== adapter || existing.baseUrl !== baseUrl);
     const api = existing
       ? { ...existing, name, baseUrl, adapter, concurrency, ...(changedAdapter ? { models: [], selectedModel: '', routePrefix: null } : {}) }
-      : { id: crypto.randomUUID(), name, baseUrl, adapter, concurrency, enabled: true, selected: true, models: [], selectedModel: '', routePrefix: null };
+      : { id: createLocalId('provider'), name, baseUrl, adapter, concurrency, enabled: true, selected: true, models: [], selectedModel: '', routePrefix: null };
     const configured = await localPost('/api/providers/configure', { api, credential });
     credentialStatus.set(api.id, Boolean(configured.credentialSet));
     if (existing) state.apis = state.apis.map((item) => item.id === api.id ? api : item);
@@ -495,6 +659,7 @@ function addManualModel(apiId) {
 }
 
 function submitGeneration() {
+  if (importingWorkspace) return;
   const prompt = $('#prompt-input').value.trim();
   if (!prompt) {
     toast('先写下你想生成的画面。', 'error');
@@ -508,31 +673,39 @@ function submitGeneration() {
   }
   const count = clamp(Number($('#count-input').value) || 1, 1, 8);
   const dispatchMode = $('#dispatch-mode').value;
-  const batchId = crypto.randomUUID();
+  const batchId = createLocalId('batch');
+  const canvas = activeCanvas();
+  const origin = canvasCenterInWorld(canvas);
+  const reference = composerReference ? { ...composerReference } : null;
   const promptOptions = {
     prompt,
     negativePrompt: $('#negative-input').value.trim(),
     size: $('#size-input').value,
     quality: $('#quality-input').value,
     createdAt: new Date().toISOString(),
+    referenceAssetId: reference?.assetId || '',
+    referenceItemId: composerSourceItemId,
   };
   const jobs = dispatchMode === 'per-api'
     ? selectedApis.flatMap((preferredApi) => Array.from({ length: count }, () => ({ preferredApi })))
     : Array.from({ length: count }, () => ({ preferredApi: selectedApis[0] }));
   for (const { preferredApi } of jobs) {
-      const historyId = crypto.randomUUID();
+      const historyId = createLocalId('history');
       const job = {
-        id: crypto.randomUUID(),
+        id: createLocalId('job'),
         batchId,
         historyId,
+        canvasId: canvas.id,
+        origin,
         preferredApiId: preferredApi.id,
         apiIds: selectedApis.map((api) => api.id),
         ...promptOptions,
       };
       pendingJobs.push(job);
-      state.history.unshift({ id: historyId, batchId, apiId: preferredApi.id, prompt, negativePrompt: promptOptions.negativePrompt, size: promptOptions.size, quality: promptOptions.quality, apiName: preferredApi.name, model: preferredApi.selectedModel, status: 'queued', createdAt: promptOptions.createdAt, assetId: '', error: '' });
+      state.history.unshift({ id: historyId, batchId, canvasId: canvas.id, apiId: preferredApi.id, ...promptOptions, apiName: preferredApi.name, model: preferredApi.selectedModel, status: 'queued', assetId: '', error: '' });
   }
   $('#prompt-input').value = '';
+  clearComposerReference();
   persist();
   render();
   pumpQueue();
@@ -577,15 +750,20 @@ async function runJob(job, api, signal) {
   if (!history) return;
   const startedAt = performance.now();
   try {
-    const outputs = await generateImage(api, { ...job, signal });
+    let referenceImage = '';
+    if (job.referenceAssetId) {
+      const referenceBlob = await readAsset(job.referenceAssetId);
+      if (!referenceBlob) throw new Error('找不到参考图片，请重新选择画布节点。');
+      referenceImage = await blobToDataUrl(referenceBlob);
+      if (referenceImage.length > 18_000_000) throw new Error('参考图片太大，请先缩小图片后再试。');
+    }
+    const outputs = await generateImage(api, { ...job, referenceImage, signal });
     let firstAssetId = '';
     for (const output of outputs) {
       const blob = await outputToBlob(output, signal);
       const assetId = writeAsset(blob);
       if (!firstAssetId) firstAssetId = assetId;
-      const item = addCanvasResult({ job, api, assetId });
-      appendCanvasItem(item);
-      renderRecentHistory();
+      addCanvasResult({ job, api, assetId });
     }
     recordApiMetric(api, performance.now() - startedAt, true);
     history.status = 'success';
@@ -630,24 +808,38 @@ async function outputToBlob(output, signal) {
 }
 
 function addCanvasResult({ job, api, assetId }) {
-  const index = state.items.length;
-  const boardRect = canvasBoard.getBoundingClientRect();
-  const centerX = (-state.viewport.x + Math.max(boardRect.width, 500) / 2) / state.viewport.scale;
-  const centerY = (-state.viewport.y + Math.max(boardRect.height, 400) / 2) / state.viewport.scale;
+  const canvas = findCanvas(state, job.canvasId);
+  if (!canvas) return;
   const item = {
-    id: crypto.randomUUID(),
+    id: createLocalId('item'),
     assetId,
     prompt: job.prompt,
     negativePrompt: job.negativePrompt,
+    parentItemId: job.referenceItemId,
+    referenceAssetId: job.referenceAssetId || '',
     apiId: api.id,
     apiName: api.name,
     model: api.selectedModel,
     createdAt: new Date().toISOString(),
-    x: centerX - 126 + (index % 4) * 28,
-    y: centerY - 135 + (index % 4) * 28,
+    ...placeCanvasNode(canvas, job.origin, job.referenceItemId),
   };
-  state.items.push(item);
-  return item;
+  addCanvasNode(canvas, item);
+}
+
+function canvasCenterInWorld({ viewport }) {
+  const width = canvasBoard.clientWidth || $('#canvas-view').parentElement.clientWidth || 500;
+  const height = canvasBoard.clientHeight || 400;
+  return { x: (width / 2 - viewport.x) / viewport.scale, y: (height / 2 - viewport.y) / viewport.scale };
+}
+
+function placeCanvasNode({ items }, origin, parentId) {
+  const parent = items.find((item) => item.id === parentId);
+  const siblings = parent ? items.filter((item) => item.parentItemId === parent.id).length : 0;
+  const offset = (items.length % 5) * 28;
+  return {
+    x: parent ? parent.x + 310 * (Math.floor(siblings / 4) + 1) : origin.x - 126 + offset,
+    y: parent ? parent.y + (siblings % 4) * 390 : origin.y - 135 + offset,
+  };
 }
 
 function recordApiMetric(api, durationMs, succeeded) {
@@ -676,6 +868,7 @@ function cancelRemainingJobs() {
 }
 
 function setView(view) {
+  if (view !== 'canvas') finishBoardDrag();
   state.activeView = view;
   historyRenderLimit = HISTORY_RENDER_LIMIT;
   updateView();
@@ -703,7 +896,7 @@ async function downloadAsset(assetId, prefix = 'canvas-image') {
 }
 
 function removeCanvasItem(itemId) {
-  state.items = state.items.filter((item) => item.id !== itemId);
+  if (!removeNode(activeCanvas(), itemId)) return;
   persist();
   renderCanvas();
 }
@@ -711,17 +904,16 @@ function removeCanvasItem(itemId) {
 function restoreHistory(entryId) {
   const entry = state.history.find((item) => item.id === entryId);
   if (!entry?.assetId) return;
-  const boardRect = canvasBoard.getBoundingClientRect();
-  const item = {
-    id: crypto.randomUUID(), assetId: entry.assetId, prompt: entry.prompt, negativePrompt: entry.negativePrompt || '',
-    apiId: entry.apiId || '', apiName: entry.apiName || '历史结果', model: entry.model || '', createdAt: entry.createdAt,
-    x: (-state.viewport.x + boardRect.width / 2) / state.viewport.scale - 126 + (state.items.length % 5) * 25,
-    y: (-state.viewport.y + boardRect.height / 2) / state.viewport.scale - 135 + (state.items.length % 5) * 25,
-  };
-  state.items.push(item);
-  persist();
   setView('canvas');
-  renderCanvas();
+  const canvas = activeCanvas();
+  const parentId = !entry.canvasId || entry.canvasId === canvas.id ? entry.referenceItemId || '' : '';
+  const item = {
+    id: createLocalId('item'), assetId: entry.assetId, prompt: entry.prompt, negativePrompt: entry.negativePrompt || '',
+    parentItemId: parentId, referenceAssetId: entry.referenceAssetId || '',
+    apiId: entry.apiId || '', apiName: entry.apiName || '历史结果', model: entry.model || '', createdAt: entry.createdAt,
+    ...placeCanvasNode(canvas, canvasCenterInWorld(canvas), parentId),
+  };
+  addCanvasNode(canvas, item);
   toast('图片已放到画布。');
 }
 
@@ -730,6 +922,14 @@ function retryHistory(entryId) {
   if (!entry) return;
   $('#prompt-input').value = entry.prompt;
   $('#negative-input').value = entry.negativePrompt || '';
+  const canvas = activeCanvas();
+  const referenceParent = !entry.canvasId || entry.canvasId === canvas.id ? canvas.items.find((item) => item.id === entry.referenceItemId) : null;
+  composerSourceItemId = referenceParent?.id || '';
+  composerReference = entry.referenceAssetId
+    ? { assetId: entry.referenceAssetId, label: referenceParent?.prompt || '历史参考图' }
+    : null;
+  $('#reference-thumb').removeAttribute('src');
+  renderComposerReference();
   if ($('#quality-input')) $('#quality-input').value = entry.quality || 'standard';
   if ($('#size-input')) $('#size-input').value = entry.size || '1024x1024';
   if (entry.apiId) {
@@ -762,77 +962,96 @@ async function bootstrap() {
 }
 
 function canvasCenter() {
-  if (!state.items.length) {
-    state.viewport = { x: canvasBoard.clientWidth / 2, y: canvasBoard.clientHeight / 2, scale: 1 };
+  const { items, viewport } = activeCanvas();
+  if (!items.length) {
+    Object.assign(viewport, { x: 0, y: 0, scale: 1 });
   } else {
-    const xs = state.items.map((item) => item.x + 126);
-    const ys = state.items.map((item) => item.y + 135);
+    const xs = items.map((item) => item.x + 126);
+    const ys = items.map((item) => item.y + 135);
     const midX = (Math.min(...xs) + Math.max(...xs)) / 2;
     const midY = (Math.min(...ys) + Math.max(...ys)) / 2;
-    state.viewport.x = canvasBoard.clientWidth / 2 - midX * state.viewport.scale;
-    state.viewport.y = canvasBoard.clientHeight / 2 - midY * state.viewport.scale;
+    viewport.x = canvasBoard.clientWidth / 2 - midX * viewport.scale;
+    viewport.y = canvasBoard.clientHeight / 2 - midY * viewport.scale;
   }
   persist();
   renderCanvas();
 }
 
-function zoomAt(factor, clientX = canvasBoard.clientWidth / 2, clientY = canvasBoard.clientHeight / 2) {
+function zoomAt(factor, clientX, clientY) {
+  if (dragState) return;
+  const { viewport } = activeCanvas();
   const bounds = canvasBoard.getBoundingClientRect();
-  const px = clientX - bounds.left;
-  const py = clientY - bounds.top;
-  const oldScale = state.viewport.scale;
+  const px = clientX === undefined ? bounds.width / 2 : clientX - bounds.left;
+  const py = clientY === undefined ? bounds.height / 2 : clientY - bounds.top;
+  const oldScale = viewport.scale;
   const newScale = clamp(oldScale * factor, 0.25, 2.2);
   const ratio = newScale / oldScale;
-  state.viewport.x = px - (px - state.viewport.x) * ratio;
-  state.viewport.y = py - (py - state.viewport.y) * ratio;
-  state.viewport.scale = newScale;
-  canvasWorld.style.transform = `translate(${state.viewport.x}px, ${state.viewport.y}px) scale(${newScale})`;
+  viewport.x = px - (px - viewport.x) * ratio;
+  viewport.y = py - (py - viewport.y) * ratio;
+  viewport.scale = newScale;
+  canvasWorld.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${newScale})`;
   $('#zoom-label').textContent = `${Math.round(newScale * 100)}%`;
   persist();
 }
 
 function handleBoardPointerDown(event) {
-  if (event.button !== 0) return;
+  if (event.button !== 0 || dragState) return;
+  const { items, viewport } = activeCanvas();
   const card = event.target.closest('.canvas-card');
-  const dragHandle = event.target.closest('[data-drag-handle]');
-  if (card && dragHandle) {
-    const item = state.items.find((entry) => entry.id === card.dataset.itemId);
+  const interactive = event.target.closest('button, input, textarea, select, a');
+  if (card && !interactive) {
+    const item = items.find((entry) => entry.id === card.dataset.itemId);
     if (!item) return;
-    dragState = { type: 'item', id: item.id, startX: event.clientX, startY: event.clientY, itemX: item.x, itemY: item.y };
+    dragState = { type: 'item', pointerId: event.pointerId, item, before: { x: item.x, y: item.y }, startX: event.clientX, startY: event.clientY, moved: false };
     canvasBoard.setPointerCapture(event.pointerId);
     event.preventDefault();
     return;
   }
-  if (card || event.target.closest('button, input, textarea, select')) return;
-  dragState = { type: 'pan', startX: event.clientX, startY: event.clientY, x: state.viewport.x, y: state.viewport.y };
+  if (card || interactive) return;
+  dragState = { type: 'pan', pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, before: { x: viewport.x, y: viewport.y } };
   canvasBoard.classList.add('is-panning');
   canvasBoard.setPointerCapture(event.pointerId);
 }
 
 function handleBoardPointerMove(event) {
-  if (!dragState) return;
+  if (dragState?.pointerId !== event.pointerId) return;
+  const { viewport } = activeCanvas();
   const dx = event.clientX - dragState.startX;
   const dy = event.clientY - dragState.startY;
   if (dragState.type === 'pan') {
-    state.viewport.x = dragState.x + dx;
-    state.viewport.y = dragState.y + dy;
-    canvasWorld.style.transform = `translate(${state.viewport.x}px, ${state.viewport.y}px) scale(${state.viewport.scale})`;
+    viewport.x = dragState.before.x + dx;
+    viewport.y = dragState.before.y + dy;
+    canvasWorld.style.transform = `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`;
   } else {
-    const item = state.items.find((entry) => entry.id === dragState.id);
-    const card = canvasItems.querySelector(`[data-item-id="${cssEscape(dragState.id)}"]`);
-    if (item && card) {
-      item.x = dragState.itemX + dx / state.viewport.scale;
-      item.y = dragState.itemY + dy / state.viewport.scale;
+    if (!dragState.moved && Math.hypot(dx, dy) < 4) return;
+    dragState.moved = true;
+    const { item, before } = dragState;
+    const card = canvasItems.querySelector(`[data-item-id="${cssEscape(item.id)}"]`);
+    if (card) {
+      card.classList.add('is-dragging');
+      item.x = before.x + dx / viewport.scale;
+      item.y = before.y + dy / viewport.scale;
       card.style.left = `${item.x}px`;
       card.style.top = `${item.y}px`;
+      renderCanvasLinks();
     }
   }
 }
 
-function handleBoardPointerUp() {
+function finishBoardDrag(cancel = false) {
   if (!dragState) return;
+  const { type, item, before, pointerId } = dragState;
   dragState = null;
   canvasBoard.classList.remove('is-panning');
+  if (canvasBoard.hasPointerCapture(pointerId)) canvasBoard.releasePointerCapture(pointerId);
+  const canvas = activeCanvas();
+  if (cancel) {
+    Object.assign(type === 'item' ? item : canvas.viewport, before);
+    renderCanvas();
+  } else if (type === 'item') {
+    canvasItems.querySelector(`[data-item-id="${cssEscape(item.id)}"]`)?.classList.remove('is-dragging');
+    if (recordNodeMove(canvas, item.id, before)) renderNodeEditControls();
+  }
   persist();
 }
 
@@ -846,61 +1065,68 @@ function blobToDataUrl(blob) {
 }
 
 async function exportWorkspace() {
-  const ids = [...new Set([...state.items.map((item) => item.assetId), ...state.history.map((entry) => entry.assetId).filter(Boolean)])];
-  const assets = {};
+  const apis = state.apis.map(({ id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix }) => ({
+    id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix,
+  }));
+  const payload = JSON.parse(JSON.stringify({ format: 'infinite-canvas', version: 2, exportedAt: new Date().toISOString(), ...serializeCanvases(state), apis, history: state.history }));
+  const ids = [...new Set([
+    ...payload.canvases.flatMap(({ items }) => items.flatMap((item) => [item.assetId, item.referenceAssetId])),
+    ...payload.history.flatMap((entry) => [entry.assetId, entry.referenceAssetId]),
+  ].filter(Boolean))];
+  const assets = Object.create(null);
   for (const id of ids) {
     const blob = await readAsset(id);
     if (blob) assets[id] = await blobToDataUrl(blob);
   }
-  const apis = state.apis.map(({ id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix }) => ({
-    id, name, baseUrl, adapter, enabled, selected, concurrency, models, selectedModel, routePrefix,
-  }));
-  const payload = { format: 'infinite-canvas', version: 1, exportedAt: new Date().toISOString(), apis, items: state.items, history: state.history, viewport: state.viewport, assets };
+  payload.assets = assets;
   downloadBlob(new Blob([JSON.stringify(payload)], { type: 'application/json' }), `infinite-canvas-${new Date().toISOString().slice(0, 10)}.json`);
   toast('画布和历史图片已导出，文件中不含 API 凭据。');
 }
 
 async function importWorkspace(file) {
-  if (!file) return;
+  if (!file || importingWorkspace) return;
+  if (pendingJobs.length || activeControllers.size) {
+    toast('请等待生成任务结束后再导入工作区。');
+    return;
+  }
+  importingWorkspace = true;
+  $('#generate-button').disabled = true;
   try {
     const payload = JSON.parse(await file.text());
-    if (payload?.format !== 'infinite-canvas' || payload.version !== 1) throw new Error('文件格式不受支持。');
-    const apis = Array.isArray(payload.apis) ? payload.apis.map(sanitizeApi).filter(Boolean) : [];
-    const items = Array.isArray(payload.items) ? payload.items.filter(validCanvasItem).slice(0, 4000) : [];
-    const history = Array.isArray(payload.history) ? payload.history.filter(validHistoryItem).slice(0, 5000) : [];
-    const assetPairs = Object.entries(payload.assets || {}).slice(0, 5000);
-    for (const [id, dataUrl] of assetPairs) {
-      if (typeof id !== 'string' || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) continue;
+    if (payload?.format !== 'infinite-canvas' || ![1, 2].includes(payload.version)) throw new Error('文件格式不受支持。');
+    if (!window.confirm('导入会替换当前工作区中的所有画布和生成记录。继续导入？')) return;
+    const nextState = readWorkspace(payload);
+    const assets = [];
+    for (const [id, dataUrl] of Object.entries(payload.assets || {}).slice(0, 5000)) {
+      if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) continue;
       const response = await fetch(dataUrl);
-      const blob = await response.blob();
-      memoryAssets.set(id, blob);
-      const db = await dbPromise;
-      if (db) await new Promise((resolve, reject) => {
-        const tx = db.transaction('assets', 'readwrite');
-        tx.objectStore('assets').put({ id, blob, createdAt: Date.now() });
-        tx.oncomplete = resolve;
-        tx.onerror = () => reject(tx.error);
-      });
+      assets.push([id, await response.blob()]);
     }
-    state = {
-      apis,
-      items,
-      history,
-      viewport: {
-        x: finiteNumber(payload.viewport?.x, 0),
-        y: finiteNumber(payload.viewport?.y, 0),
-        scale: clamp(finiteNumber(payload.viewport?.scale, 1), 0.25, 2.2),
-      },
-      activeView: 'canvas',
-    };
+    await persistAssets(assets);
+    for (const [id, blob] of assets) {
+      memoryAssets.set(id, blob);
+      if (objectUrls.has(id)) URL.revokeObjectURL(objectUrls.get(id));
+      objectUrls.delete(id);
+    }
+    finishBoardDrag();
+    state = nextState;
+    canvasDrafts.clear();
+    $('#prompt-input').value = '';
+    $('#negative-input').value = '';
+    clearComposerReference();
+    imageDetailSource = null;
+    if ($('#image-detail-modal').open) $('#image-detail-modal').close();
+    historyRenderLimit = HISTORY_RENDER_LIMIT;
     credentialStatus.clear();
-    await localPost('/api/providers/sync', { apis });
-    await refreshCredentialStatus();
-    persist();
     render();
-    toast('画布已导入。API 凭据需要重新填写。');
+    saveWorkspace();
+    await bootstrap();
+    toast('工作区已导入。');
   } catch (error) {
     toast(`导入失败：${safeErrorMessage(error)}`, 'error');
+  } finally {
+    importingWorkspace = false;
+    $('#generate-button').disabled = false;
   }
 }
 
@@ -965,11 +1191,28 @@ apiList.addEventListener('keydown', (event) => {
 canvasItems.addEventListener('click', (event) => {
   const button = event.target.closest('[data-action]');
   if (!button) return;
-  const item = state.items.find((entry) => entry.id === button.dataset.id);
+  const item = activeCanvas().items.find((entry) => entry.id === button.dataset.id);
   if (!item) return;
   if (button.dataset.action === 'remove-item') removeCanvasItem(item.id);
   if (button.dataset.action === 'download-item') downloadAsset(item.assetId);
+  if (button.dataset.action === 'show-details') void openImageDetails(item.id);
+  if (button.dataset.action === 'use-prompt') applyItemToComposer(item);
+  if (button.dataset.action === 'use-reference') applyItemToComposer(item, true);
 });
+
+$('#image-detail-modal').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-image-detail-action]');
+  if (!button) return;
+  const item = imageDetailSource?.fromHistory
+    ? state.history.find((entry) => entry.id === imageDetailSource.id && entry.assetId)
+    : activeCanvas().items.find((entry) => entry.id === imageDetailSource?.id);
+  if (!item) return;
+  $('#image-detail-modal').close();
+  applyItemToComposer(item, button.dataset.imageDetailAction === 'use-reference', imageDetailSource.fromHistory);
+});
+
+$('#close-image-detail').addEventListener('click', () => $('#image-detail-modal').close());
+$('#remove-reference-button').addEventListener('click', clearComposerReference);
 
 $('#history-grid').addEventListener('click', (event) => {
   const button = event.target.closest('[data-action]');
@@ -981,6 +1224,10 @@ $('#history-grid').addEventListener('click', (event) => {
   }
   const entry = state.history.find((item) => item.id === button.dataset.id);
   if (!entry) return;
+  if (button.dataset.action === 'show-history-details') {
+    void openImageDetails(entry.id, true);
+    return;
+  }
   if (button.dataset.action === 'restore-history') restoreHistory(entry.id);
   if (button.dataset.action === 'retry-history') retryHistory(entry.id);
   if (button.dataset.action === 'download-history' && entry.assetId) downloadAsset(entry.assetId, 'canvas-history');
@@ -988,13 +1235,22 @@ $('#history-grid').addEventListener('click', (event) => {
 
 $('#recent-history').addEventListener('click', (event) => {
   const item = event.target.closest('[data-action="open-history"]');
-  if (item) viewHistoryEntry(item.dataset.id);
+  if (!item) return;
+  const entry = state.history.find((entry) => entry.id === item.dataset.id);
+  if (entry?.assetId) void openImageDetails(entry.id, true);
+  else if (entry) viewHistoryEntry(entry.id);
 });
 
 canvasBoard.addEventListener('pointerdown', handleBoardPointerDown);
 canvasBoard.addEventListener('pointermove', handleBoardPointerMove);
-canvasBoard.addEventListener('pointerup', handleBoardPointerUp);
-canvasBoard.addEventListener('pointercancel', handleBoardPointerUp);
+canvasBoard.addEventListener('pointerup', (event) => {
+  if (dragState?.pointerId === event.pointerId) finishBoardDrag();
+});
+for (const eventName of ['pointercancel', 'lostpointercapture']) {
+  canvasBoard.addEventListener(eventName, (event) => {
+    if (dragState?.pointerId === event.pointerId) finishBoardDrag(true);
+  });
+}
 canvasBoard.addEventListener('wheel', (event) => {
   event.preventDefault();
   zoomAt(Math.exp(-event.deltaY * 0.001), event.clientX, event.clientY);
@@ -1007,6 +1263,10 @@ $('#close-api-modal').addEventListener('click', closeApiModal);
 $('#cancel-api-modal').addEventListener('click', closeApiModal);
 $('#canvas-tab').addEventListener('click', () => setView('canvas'));
 $('#history-tab').addEventListener('click', () => setView('history'));
+$('#canvas-select').addEventListener('change', (event) => switchCanvas(event.target.value));
+$('#new-canvas-button').addEventListener('click', addCanvas);
+$('#undo-button').addEventListener('click', () => editNodes('undo'));
+$('#redo-button').addEventListener('click', () => editNodes('redo'));
 $('#view-history-button').addEventListener('click', () => setView('history'));
 $('#generate-button').addEventListener('click', submitGeneration);
 $('#zoom-in-button').addEventListener('click', () => zoomAt(1.18));
@@ -1034,11 +1294,22 @@ $('#prompt-input').addEventListener('keydown', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && $('#api-modal').open) closeApiModal();
+  if (event.key === 'Escape') {
+    if ($('#api-modal').open) closeApiModal();
+    else if (dragState) finishBoardDrag(true);
+    return;
+  }
+  if (event.defaultPrevented || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)) return;
+  if (document.querySelector('dialog[open]') || event.target.closest?.('input, textarea') || event.target.isContentEditable) return;
+  const key = event.key.toLowerCase();
+  const direction = key === 'z' ? (event.shiftKey ? 'redo' : 'undo') : key === 'y' && !event.shiftKey ? 'redo' : '';
+  if (direction && editNodes(direction)) event.preventDefault();
+});
+
+window.addEventListener('pagehide', () => {
+  if (dragState) finishBoardDrag(true);
+  if (saveTimer) saveWorkspace();
 });
 
 render();
 bootstrap();
-if (state.items.length) {
-  // Restored project cards are positioned by the saved viewport.
-}

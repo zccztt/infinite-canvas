@@ -16,7 +16,11 @@
           <span class="brand-name">canvas<span class="brand-light">/studio</span></span>
         </a>
         <div class="topbar-center">
-          <span class="workspace-label">我的工作区</span>
+          <div class="canvas-picker">
+            <label class="workspace-label" for="canvas-select">当前画布</label>
+            <select id="canvas-select" title="切换画布"></select>
+            <button class="button button-quiet button-small new-canvas-button" id="new-canvas-button" type="button">＋ 新建画布</button>
+          </div>
           <span class="save-indicator"><i></i> 已自动保存</span>
         </div>
         <div class="topbar-actions">
@@ -68,6 +72,11 @@
               <button class="view-tab" id="history-tab" type="button" role="tab" aria-selected="false">历史记录</button>
             </div>
             <div class="canvas-actions" id="canvas-actions">
+              <div class="node-edit-actions" role="group" aria-label="节点编辑">
+                <button class="button button-quiet button-small" id="undo-button" type="button" title="撤回节点操作（Ctrl / ⌘ + Z）" aria-keyshortcuts="Control+Z Meta+Z" disabled><span aria-hidden="true">↶</span> 撤回</button>
+                <button class="button button-quiet button-small" id="redo-button" type="button" title="重做节点操作（Ctrl + Y 或 Ctrl / ⌘ + Shift + Z）" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z" disabled><span aria-hidden="true">↷</span> 重做</button>
+              </div>
+              <span class="toolbar-divider"></span>
               <button class="icon-button small" id="zoom-out-button" type="button" aria-label="缩小">−</button>
               <span class="zoom-label" id="zoom-label">100%</span>
               <button class="icon-button small" id="zoom-in-button" type="button" aria-label="放大">＋</button>
@@ -82,6 +91,7 @@
           <div class="canvas-view" id="canvas-view">
             <div class="canvas-board" id="canvas-board" aria-label="无限画布">
               <div class="canvas-world" id="canvas-world">
+                <svg class="canvas-links" id="canvas-links" aria-hidden="true"></svg>
                 <div class="canvas-items" id="canvas-items"></div>
               </div>
               <div class="canvas-empty" id="canvas-empty">
@@ -89,7 +99,7 @@
                 <h2>从一个想法开始</h2>
                 <p>输入提示词，选择 API，生成结果会出现在这张画布上。</p>
               </div>
-              <div class="canvas-hint"><span class="mouse-icon" aria-hidden="true"></span>拖动画布 · 滚轮缩放</div>
+              <div class="canvas-hint"><span class="mouse-icon" aria-hidden="true"></span>拖动画布或节点 · 滚轮缩放</div>
             </div>
             <div class="queue-status hidden" id="queue-status"></div>
           </div>
@@ -106,6 +116,11 @@
             <div class="composer-topline">
               <div class="composer-label"><span class="sparkle">✳</span> 创作提示词</div>
               <div class="composer-tip">Shift + Enter 换行</div>
+            </div>
+            <div class="reference-chip hidden" id="reference-chip">
+              <img id="reference-thumb" alt="" />
+              <div class="reference-chip-copy"><strong>参考图片</strong><span id="reference-label"></span></div>
+              <button class="reference-remove" id="remove-reference-button" type="button" title="移除参考图" aria-label="移除参考图">×</button>
             </div>
             <textarea id="prompt-input" rows="2" maxlength="32000" placeholder="描述你想生成的画面……"></textarea>
             <div class="composer-options">
@@ -147,6 +162,27 @@
         <div class="modal-error hidden" id="api-form-error"></div>
         <div class="modal-actions"><button class="button button-quiet" id="cancel-api-modal" type="button">取消</button><button class="button button-primary" id="save-api-button" type="submit">保存服务</button></div>
       </form>
+    </dialog>
+
+    <dialog class="modal image-detail-modal" id="image-detail-modal" aria-labelledby="image-detail-title">
+      <div class="image-detail-shell">
+        <div class="image-detail-header">
+          <div><p class="eyebrow">画布节点</p><h2 id="image-detail-title">生成详情</h2></div>
+          <button class="icon-button" id="close-image-detail" type="button" aria-label="关闭">×</button>
+        </div>
+        <div class="image-detail-body">
+          <div class="image-detail-preview"><img id="image-detail-preview" alt="生成图片预览" /></div>
+          <div class="image-detail-copy">
+            <section><h3>生成提示词</h3><pre id="image-detail-prompt"></pre></section>
+            <section id="image-detail-negative-section" class="hidden"><h3>负面提示词</h3><pre id="image-detail-negative"></pre></section>
+            <p class="image-detail-meta" id="image-detail-meta"></p>
+          </div>
+        </div>
+        <div class="image-detail-actions">
+          <button class="button button-quiet" type="button" data-image-detail-action="use-prompt">只用提示词</button>
+          <button class="button button-primary" type="button" data-image-detail-action="use-reference">以图片为参考继续</button>
+        </div>
+      </div>
     </dialog>
 
     <div class="toast-region" id="toast-region" aria-live="polite"></div>

@@ -17,7 +17,7 @@ const contentTypes = new Map([
   ['.jpg', 'image/jpeg'],
   ['.webp', 'image/webp'],
 ]);
-const publicFiles = new Set(['index.html', 'styles.css', 'src/app.js', 'src/api-adapters.js', 'src/core.js']);
+const publicFiles = new Set(['index.html', 'styles.css', 'src/app.js', 'src/api-adapters.js', 'src/core.js', 'src/canvas-workspace.js']);
 
 function sendJson(response, status, payload) {
   const body = JSON.stringify(payload);
@@ -66,7 +66,7 @@ async function handleApiRequest(request, response, pathname) {
     return true;
   }
 
-  const body = await readJson(request);
+  const body = await readJson(request, pathname === '/api/providers/generate' ? 22 * 1024 * 1024 : 120_000);
   try {
     if (pathname === '/api/providers/sync') {
       sendJson(response, 200, { providers: await syncProviders(body.apis) });

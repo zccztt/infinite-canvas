@@ -138,10 +138,20 @@ function normalizeQuality(value) {
   return ['fast', 'standard', 'hd'].includes(value) ? value : 'standard';
 }
 
-async function generateOpenAi(provider, model, prompt, negativePrompt, size, quality, signal, credential) {
+function normalizeReferenceImage(value) {
+  if (!value) return null;
+  if (typeof value !== 'string' || value.length > 18_000_000) throw new Error('参考图片太大或格式无效。');
+  const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(value);
+  if (!match) throw new Error('参考图片仅支持 PNG、JPEG 或 WebP 格式。');
+  return { dataUrl: value, mimeType: match[1], data: match[2] };
+}
+
+async function generateOpenAi(provider, model, prompt, negativePrompt, size, quality, signal, credential, referenceImage) {
   const root = provider.routePrefix || `${provider.baseUrl}/v1`;
   const finalPrompt = negativePrompt ? `${prompt}\n\nAvoid: ${negativePrompt}` : prompt;
   const body = { model, prompt: finalPrompt, n: 1, size: size || '1024x1024' };
+  if (referenceImage) body.images = [{ image_url: referenceImage.dataUrl }];
+  const endpoint = referenceImage ? 'edits' : 'generations';
   const qualityMap = /dall[-_ ]?e[-_ ]?3/i.test(model)
     ? { fast: 'standard', standard: null, hd: 'hd' }
     : { fast: 'low', standard: 'medium', hd: 'high' };
@@ -155,13 +165,13 @@ async function generateOpenAi(provider, model, prompt, negativePrompt, size, qua
     signal: requestSignal(signal, 180000),
     redirect: 'error',
   };
-  let response = await fetch(`${root}/images/generations`, { ...requestOptions, body: JSON.stringify(body) });
+  let response = await fetch(`${root}/images/${endpoint}`, { ...requestOptions, body: JSON.stringify(body) });
   if (!response.ok && body.quality && [400, 422].includes(response.status)) {
     // Some older compatible gateways reject the optional quality field. Retry
     // once with the legacy request shape instead of failing the whole job.
     await response.arrayBuffer().catch(() => {});
     delete body.quality;
-    response = await fetch(`${root}/images/generations`, { ...requestOptions, body: JSON.stringify(body) });
+    response = await fetch(`${root}/images/${endpoint}`, { ...requestOptions, body: JSON.stringify(body) });
   }
   if (!response.ok) await responseError(response, credential);
   const images = normalizeImageResults(await response.json());
@@ -169,19 +179,21 @@ async function generateOpenAi(provider, model, prompt, negativePrompt, size, qua
   return resolveImages(images, signal);
 }
 
-async function generateGemini(provider, model, prompt, negativePrompt, size, quality, signal, credential) {
+async function generateGemini(provider, model, prompt, negativePrompt, size, quality, signal, credential, referenceImage) {
   if (!credential) throw new Error('该服务需要 API 凭据，请编辑服务并填写凭据。');
   const ratio = size === '1536x1024' ? '3:2 landscape' : size === '1024x1536' ? '2:3 portrait' : '1:1 square';
   const finalPrompt = [prompt, negativePrompt ? `Avoid these elements: ${negativePrompt}` : '', `Use a ${ratio} composition.`].filter(Boolean).join('\n\n');
   quality = normalizeQuality(quality);
   const aspectRatio = size === '1536x1024' ? '3:2' : size === '1024x1536' ? '2:3' : '1:1';
   const imageSize = quality === 'hd' ? '2K' : '1K';
+  const input = [{ type: 'text', text: finalPrompt }];
+  if (referenceImage) input.push({ type: 'image', data: referenceImage.data, mime_type: referenceImage.mimeType });
   const response = await fetch(`${provider.routePrefix || `${normalizeBaseUrl(provider.baseUrl)}/v1beta`}/interactions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authorization(provider, credential), 'Api-Revision': '2026-05-20' },
     body: JSON.stringify({
       model,
-      input: [{ type: 'text', text: finalPrompt }],
+       input,
       response_format: { type: 'image', aspect_ratio: aspectRatio, image_size: imageSize },
     }),
     signal: requestSignal(signal, 180000),
@@ -307,13 +319,14 @@ export async function generateWithProvider(input, signal) {
   const model = String(input.model || '').slice(0, 180);
   const prompt = String(input.prompt || '').slice(0, 32000);
   const negativePrompt = String(input.negativePrompt || '').slice(0, 4000);
+  const referenceImage = normalizeReferenceImage(input.referenceImage);
   if (!model || !prompt.trim()) throw new Error('模型和提示词不能为空。');
   const release = await acquireProviderSlot(provider, signal);
   try {
     const credential = providerCredentials.get(provider.id) || '';
     return provider.adapter === 'gemini'
-      ? await generateGemini(provider, model, prompt, negativePrompt, input.size, input.quality, signal, credential)
-      : await generateOpenAi(provider, model, prompt, negativePrompt, input.size, input.quality, signal, credential);
+      ? await generateGemini(provider, model, prompt, negativePrompt, input.size, input.quality, signal, credential, referenceImage)
+      : await generateOpenAi(provider, model, prompt, negativePrompt, input.size, input.quality, signal, credential, referenceImage);
   } finally {
     release();
   }

@@ -108,3 +108,55 @@ test('sends the fast quality mode to OpenAI-compatible image APIs', async () => 
     removeProvider('test-provider-quality');
   }
 });
+
+test('sends reference images through the OpenAI-compatible edits endpoint', async () => {
+  const previousFetch = globalThis.fetch;
+  let requestUrl;
+  let requestBody;
+  globalThis.fetch = async (url, options) => {
+    requestUrl = String(url);
+    requestBody = JSON.parse(options.body);
+    return new Response(JSON.stringify({ data: [{ b64_json: 'YWJj' }] }), { headers: { 'Content-Type': 'application/json' } });
+  };
+
+  try {
+    configureProvider({ id: 'test-provider-reference', name: 'Test', baseUrl: 'https://images.example.test', adapter: 'openai', enabled: true, concurrency: 1 });
+    await generateWithProvider({
+      apiId: 'test-provider-reference',
+      model: 'test-model',
+      prompt: 'synthetic reference test',
+      referenceImage: 'data:image/png;base64,YWJj',
+    }, new AbortController().signal);
+    assert.equal(requestUrl, 'https://images.example.test/v1/images/edits');
+    assert.deepEqual(requestBody.images, [{ image_url: 'data:image/png;base64,YWJj' }]);
+  } finally {
+    globalThis.fetch = previousFetch;
+    removeProvider('test-provider-reference');
+  }
+});
+
+test('sends reference images as image input to Gemini interactions', async () => {
+  const previousFetch = globalThis.fetch;
+  let requestUrl;
+  let requestBody;
+  globalThis.fetch = async (url, options) => {
+    requestUrl = String(url);
+    requestBody = JSON.parse(options.body);
+    return new Response(JSON.stringify({ output_image: { data: 'YWJj', mime_type: 'image/png' } }), { headers: { 'Content-Type': 'application/json' } });
+  };
+
+  try {
+    configureProvider({ id: 'test-provider-gemini-reference', name: 'Test', baseUrl: 'https://images.example.test', adapter: 'gemini', enabled: true, concurrency: 1 }, 'synthetic-test-value');
+    await generateWithProvider({
+      apiId: 'test-provider-gemini-reference',
+      model: 'test-image-model',
+      prompt: 'synthetic reference test',
+      referenceImage: 'data:image/webp;base64,YWJj',
+    }, new AbortController().signal);
+    assert.equal(requestUrl, 'https://images.example.test/v1beta/interactions');
+    assert.deepEqual(requestBody.input[1], { type: 'image', data: 'YWJj', mime_type: 'image/webp' });
+  } finally {
+    globalThis.fetch = previousFetch;
+    removeProvider('test-provider-gemini-reference');
+  }
+});
