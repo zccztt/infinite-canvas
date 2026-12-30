@@ -2,11 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createCanvas,
+  connectNodes,
+  connectionError,
+  disconnectNodes,
   findCanvas,
+  insertGraph,
   insertNode,
+  layoutNodes,
   loadCanvases,
   recordNodeMove,
   removeNode,
+  removeNodes,
+  resolveGenerator,
   replayNodeEdit,
   serializeCanvases,
 } from '../src/canvas-workspace.js';
@@ -118,4 +125,47 @@ test('ignores duplicated or invalid canvases and falls back to a valid active ca
   assert.equal(workspace.activeCanvasId, 'first');
   assert.equal(workspace.canvases[0].items.length, 1);
   assert.equal(workspace.canvases[0].viewport.scale, 2.2);
+});
+
+test('validates typed connections and resolves text, settings and image inputs', () => {
+  const canvas = createCanvas('first', '画布 1');
+  const text = { id: 'text', type: 'text', prompt: '一个红色斗篷女孩', x: 0, y: 0 };
+  const image = node('image');
+  const settings = { id: 'settings', type: 'settings', model: 'image-model', size: '1536x1024', quality: 'hd', count: 2, x: 0, y: 300 };
+  const generator = { id: 'generator', type: 'generator', prompt: '站在森林里', x: 400, y: 0 };
+  insertGraph(canvas, [text, image, settings, generator]);
+  assert.equal(connectNodes(canvas, text.id, generator.id), '');
+  assert.equal(connectNodes(canvas, image.id, generator.id), '');
+  assert.equal(connectNodes(canvas, settings.id, generator.id), '');
+  assert.match(connectionError(canvas, generator.id, text.id), /生成节点/);
+  assert.match(connectionError(canvas, generator.id, generator.id), /自身/);
+  const resolved = resolveGenerator(canvas, generator);
+  assert.equal(resolved.prompt, '一个红色斗篷女孩\n\n站在森林里');
+  assert.deepEqual(resolved.referenceAssetIds, ['asset-image']);
+  assert.equal(resolved.settings.model, 'image-model');
+  assert.equal(disconnectNodes(canvas, image.id, generator.id), true);
+  assert.deepEqual(resolveGenerator(canvas, generator).referenceAssetIds, []);
+});
+
+test('removing a group of nodes also removes dangling links and is undoable', () => {
+  const canvas = createCanvas('first', '画布 1');
+  const a = node('a');
+  const b = { id: 'b', type: 'generator', prompt: '生成', x: 300, y: 0 };
+  const c = { id: 'c', type: 'generator', prompt: '第二个生成', x: 300, y: 400 };
+  insertGraph(canvas, [a, b, c], [{ from: 'a', to: 'b' }, { from: 'a', to: 'c' }]);
+  assert.equal(removeNodes(canvas, new Set(['a', 'b'])), true);
+  assert.deepEqual(canvas.items.map(({ id }) => id), ['c']);
+  assert.deepEqual(canvas.links, []);
+  assert.equal(replayNodeEdit(canvas, 'undo'), true);
+  assert.deepEqual(canvas.items.map(({ id }) => id), ['a', 'b', 'c']);
+  assert.equal(canvas.links.length, 2);
+});
+
+test('automatic layout places linked nodes in increasing topological columns', () => {
+  const canvas = createCanvas('first', '画布 1');
+  insertGraph(canvas, [node('a'), { id: 'b', type: 'generator', prompt: 'b', x: 100, y: 500 }, { id: 'c', type: 'generator', prompt: 'c', x: 100, y: 900 }], [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }]);
+  assert.equal(layoutNodes(canvas), true);
+  assert.ok(canvas.items.find(({ id }) => id === 'a').x < canvas.items.find(({ id }) => id === 'b').x);
+  assert.ok(canvas.items.find(({ id }) => id === 'b').x < canvas.items.find(({ id }) => id === 'c').x);
+  assert.equal(canvas.undo.length, 2);
 });

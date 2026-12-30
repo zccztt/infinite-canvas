@@ -146,12 +146,12 @@ function normalizeReferenceImage(value) {
   return { dataUrl: value, mimeType: match[1], data: match[2] };
 }
 
-async function generateOpenAi(provider, model, prompt, negativePrompt, size, quality, signal, credential, referenceImage) {
+async function generateOpenAi(provider, model, prompt, negativePrompt, size, quality, signal, credential, referenceImages) {
   const root = provider.routePrefix || `${provider.baseUrl}/v1`;
   const finalPrompt = negativePrompt ? `${prompt}\n\nAvoid: ${negativePrompt}` : prompt;
   const body = { model, prompt: finalPrompt, n: 1, size: size || '1024x1024' };
-  if (referenceImage) body.images = [{ image_url: referenceImage.dataUrl }];
-  const endpoint = referenceImage ? 'edits' : 'generations';
+  if (referenceImages.length) body.images = referenceImages.map(({ dataUrl }) => ({ image_url: dataUrl }));
+  const endpoint = referenceImages.length ? 'edits' : 'generations';
   const qualityMap = /dall[-_ ]?e[-_ ]?3/i.test(model)
     ? { fast: 'standard', standard: null, hd: 'hd' }
     : { fast: 'low', standard: 'medium', hd: 'high' };
@@ -179,7 +179,7 @@ async function generateOpenAi(provider, model, prompt, negativePrompt, size, qua
   return resolveImages(images, signal);
 }
 
-async function generateGemini(provider, model, prompt, negativePrompt, size, quality, signal, credential, referenceImage) {
+async function generateGemini(provider, model, prompt, negativePrompt, size, quality, signal, credential, referenceImages) {
   if (!credential) throw new Error('该服务需要 API 凭据，请编辑服务并填写凭据。');
   const ratio = size === '1536x1024' ? '3:2 landscape' : size === '1024x1536' ? '2:3 portrait' : '1:1 square';
   const finalPrompt = [prompt, negativePrompt ? `Avoid these elements: ${negativePrompt}` : '', `Use a ${ratio} composition.`].filter(Boolean).join('\n\n');
@@ -187,7 +187,7 @@ async function generateGemini(provider, model, prompt, negativePrompt, size, qua
   const aspectRatio = size === '1536x1024' ? '3:2' : size === '1024x1536' ? '2:3' : '1:1';
   const imageSize = quality === 'hd' ? '2K' : '1K';
   const input = [{ type: 'text', text: finalPrompt }];
-  if (referenceImage) input.push({ type: 'image', data: referenceImage.data, mime_type: referenceImage.mimeType });
+  input.push(...referenceImages.map(({ data, mimeType }) => ({ type: 'image', data, mime_type: mimeType })));
   const response = await fetch(`${provider.routePrefix || `${normalizeBaseUrl(provider.baseUrl)}/v1beta`}/interactions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authorization(provider, credential), 'Api-Revision': '2026-05-20' },
@@ -319,14 +319,17 @@ export async function generateWithProvider(input, signal) {
   const model = String(input.model || '').slice(0, 180);
   const prompt = String(input.prompt || '').slice(0, 32000);
   const negativePrompt = String(input.negativePrompt || '').slice(0, 4000);
-  const referenceImage = normalizeReferenceImage(input.referenceImage);
+  const supplied = input.referenceImages ?? (input.referenceImage ? [input.referenceImage] : []);
+  if (!Array.isArray(supplied) || supplied.length > 8) throw new Error('最多支持 8 张参考图。');
+  const referenceImages = supplied.map(normalizeReferenceImage).filter(Boolean);
+  if (referenceImages.reduce((sum, image) => sum + image.dataUrl.length, 0) > 20_000_000) throw new Error('参考图总大小超限，请缩小图片后重试。');
   if (!model || !prompt.trim()) throw new Error('模型和提示词不能为空。');
   const release = await acquireProviderSlot(provider, signal);
   try {
     const credential = providerCredentials.get(provider.id) || '';
     return provider.adapter === 'gemini'
-      ? await generateGemini(provider, model, prompt, negativePrompt, input.size, input.quality, signal, credential, referenceImage)
-      : await generateOpenAi(provider, model, prompt, negativePrompt, input.size, input.quality, signal, credential, referenceImage);
+      ? await generateGemini(provider, model, prompt, negativePrompt, input.size, input.quality, signal, credential, referenceImages)
+      : await generateOpenAi(provider, model, prompt, negativePrompt, input.size, input.quality, signal, credential, referenceImages);
   } finally {
     release();
   }

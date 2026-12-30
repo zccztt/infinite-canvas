@@ -135,6 +135,27 @@ test('sends reference images through the OpenAI-compatible edits endpoint', asyn
   }
 });
 
+test('sends multiple reference images to OpenAI-compatible edits endpoints', async () => {
+  const previousFetch = globalThis.fetch;
+  let requestBody;
+  globalThis.fetch = async (_url, options) => {
+    requestBody = JSON.parse(options.body);
+    return new Response(JSON.stringify({ data: [{ b64_json: 'YWJj' }] }), { headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    configureProvider({ id: 'test-multi-reference', name: 'Test', baseUrl: 'https://images.example.test', adapter: 'openai', enabled: true, concurrency: 1 });
+    await generateWithProvider({ apiId: 'test-multi-reference', model: 'image-model', prompt: 'combine', referenceImages: [
+      'data:image/png;base64,YWJj', 'data:image/jpeg;base64,YWJj',
+    ] }, new AbortController().signal);
+    assert.equal(requestBody.images.length, 2);
+    assert.match(requestBody.images[0].image_url, /^data:image\/png/);
+    assert.match(requestBody.images[1].image_url, /^data:image\/jpeg/);
+  } finally {
+    removeProvider('test-multi-reference');
+    globalThis.fetch = previousFetch;
+  }
+});
+
 test('sends reference images as image input to Gemini interactions', async () => {
   const previousFetch = globalThis.fetch;
   let requestUrl;
